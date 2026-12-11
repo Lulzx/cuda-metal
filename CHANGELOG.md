@@ -6,6 +6,35 @@ All notable changes to CuMetal are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-11
+
+### Fixed
+
+- **Cross-stream concurrency under `CUMETAL_USE_METAL_DEVICE_ADDRESSES=1`
+  (#224).** On macOS 15+, device-address mode now relies on the queue-attached
+  `MTLResidencySet` instead of per-dispatch read-write `useResources`, plus an
+  intra-encoder buffer barrier between batched dispatches and a per-stream
+  `MTLFence` across mixed blit/compute encoders. Cross-stream concurrency is
+  preserved and the serialization warning is no longer emitted on macOS 15+.
+- **Bounded dynamic stack writes in typed PTX record field proofs (#218).**
+  `PrivateRecordFieldProof` now proves static byte-range disjointness for
+  bounded pointer-cursor loops, indexed loops (`for (i = 0; i < N; ++i) p[i] =
+  0`), and masked offsets into the same stack frame as a record holding a
+  pointer field.
+
+### Changed
+
+- **Lower per-launch host overhead (#228).** Consolidated `pipeline_cache` and
+  the five `pipeline_uses_*` maps into a single `CachedPipeline` entry with
+  cached threadgroup-memory limits and trace-gated metadata lookups, cutting
+  Debug host submit time by 26.4% (6.500 to 4.781 us/launch across 30k
+  launches).
+- **Compact outlined MSL helpers for dynamic bit operations (#115, #124,
+  #133).** Dynamic/sign-replicating `prmt.b32`, dynamic `bfi.b32`/`bfi.b64`,
+  and dynamic `shf.{l,r}.{wrap,clamp}.b32` now lower to a single call to a
+  per-module `static inline` helper (`cm_prmt_b32`, `cm_bfi_b32`/`b64`,
+  `cm_shf_*_b32`) instead of repeating multi-op expansions at every site.
+
 ## [0.9.1] - 2026-11-25
 
 ### Fixed

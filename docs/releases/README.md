@@ -2,6 +2,8 @@
 
 [Documentation index](../README.md)
 
+- [v0.9.2](v0.9.2.md) — cross-stream concurrency in device-address mode, bounded
+  stack-loop proofs, lower launch overhead, and outlined bit-op MSL helpers
 - [v0.9.1](v0.9.1.md) — installed `cumetalc` finds its own headers (Homebrew fix)
 - [v0.9.0](v0.9.0.md) — Cuport-Matrix conformance fixes, shared memory past 32 KB,
   `cudaErrorAssert`, silent wrong answers fixed in runtime, driver and compiler
