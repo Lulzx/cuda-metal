@@ -2,6 +2,8 @@
 
 [Documentation index](../README.md)
 
+- [v0.9.3](v0.9.3.md) — AMReX 25.09 CUB look-back scan, operators/iterators,
+  and 4-argument `cudaMallocAsync` pool overload
 - [v0.9.2](v0.9.2.md) — cross-stream concurrency in device-address mode, bounded
   stack-loop proofs, lower launch overhead, and outlined bit-op MSL helpers
 - [v0.9.1](v0.9.1.md) — installed `cumetalc` finds its own headers (Homebrew fix)

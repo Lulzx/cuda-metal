@@ -6,6 +6,21 @@ All notable changes to CuMetal are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-11
+
+### Fixed
+
+- **AMReX 25.09 CUDA 12 CUB and memory-pool build regression.** Defining
+  `__CUDACC_VER_MAJOR__=12` in the `nvcc` shim activates AMReX's `AMREX_USE_CUB`
+  paths (`AMReX_GpuReduce.H`, `AMReX_Scan.H`) and 4-argument `cudaMallocAsync`
+  (`AMReX_PArena.cpp`). Added the missing clean-room CUB surface (`cub::Sum`,
+  `cub::Min`, `cub::Max`, `cub::CountingInputIterator`,
+  `cub::TransformInputIterator`, `cub::ScanTileState`,
+  `cub::TilePrefixCallbackOp`), device-side `cub::BlockLoad` / `cub::BlockExchange`
+  and multi-item `cub::BlockScan` callback overloads, plus the 4-argument
+  `cudaMallocAsync(T**, size_t, cudaMemPool_t, cudaStream_t)` overload in
+  `cuda_runtime.h`.
+
 ## [0.9.2] - 2026-12-11
 
 ### Fixed
