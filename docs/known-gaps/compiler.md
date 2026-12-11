@@ -38,8 +38,11 @@ table (not the predicate-output `lop3.{and,or}` forms), and two-halfword
 Other permutation modes, funnel widths, and tuple shapes remain explicit
 diagnostics. Bit-field lowering bounds every shift, including discarded arms.
 Constant funnel-shift counts and constant `bfi` fields fold to a few shifts and
-masks; register counts and fields keep the clamped general form, which costs
-three to four times more emitted source.
+masks; sign-free immediate `prmt.b32` lowers to a vector swizzle; and register
+counts, register `bfi` fields, and dynamic/sign-replicating `prmt.b32` lower to
+a single call to a per-module `static inline` helper (`cm_prmt_b32`,
+`cm_bfi_b32`/`b64`, `cm_shf_*_b32`) instead of repeating the multi-op expansion
+at every site.
 Extended-precision carry chains (`add.cc`, `addc`, `sub.cc`, `subc`, `mad.cc`,
 `madc`) are not supported by any PTX backend and refuse the kernel. The legacy
 PTX->LLVM lowering has no `shf` at all and refuses it with an explicit
@@ -561,15 +564,13 @@ remain rejected because Metal cannot faithfully represent their numeric result.
 A join that receives a pointer on one edge and a non-zero integer on another is
 still refused. Same-width *scalar* disagreement is resolved through the
 register's declared bit container and bitcast on the edge, which is what a
-`.b32` holding a float accumulator means, but no equivalent exists for a
-pointer: Metal has no flat address space to reconstruct one from an arbitrary
-integer, so the integer side has to be proven a pointer instead. `ggml_output_ops`
-compiled with CUDA Clang 21 hits this -- one edge carries a `cvta.global.u64`
-result and the other a null that loses its proven-zero fact across an
-intermediate join -- and is the one `conformance_compiler_backend_matrix_versions`
-cell that does not hold across all three Clang versions. CUDA Clang 22 and 23
-compile the same source without producing the join. Tracked upstream as issue
-\#76.
+`.b32` holding a float accumulator means, and loop-carried joins whose only
+integer evidence is a null seed stay provisional until the pointer edge settles
+them (`ggml_output_ops` now compiles across CUDA Clang 21, 22, and 23). No
+bit-container fallback exists for a genuine non-zero integer joined with a
+pointer: Metal has no flat address space to reconstruct a pointer from an
+arbitrary integer, so the integer side must be proven a pointer instead
+(tracked upstream as issue \#76).
 
 A pointer field read from a private record that a helper receives by reference
 must not be clobbered by the helper's other writes. When a write goes through
@@ -582,13 +583,12 @@ call-effect summary's work budget scales with the module (16 units per IR
 operation, never below the 262,144 default), so a large generated module is no
 longer refused before any proof is attempted.
 
-Still refused: a write at a runtime-variable offset into the same stack frame
-that holds the record, such as a byte-wise zeroing loop over a neighbouring
-struct (`for (i = 0; i < 144; ++i) p[i] = 0`). The importer's runtime store
-guards (above) cover this for its own proofs, but the Metal-stage record field
-proof cannot request one. generativeqc's one-electron integral kernels stop
-here after #218's two reported blockers (`__nv_longlong_as_double`, `brx.idx`
-jump tables) were removed.
+A write at a runtime-variable offset into the same stack frame that holds the
+record is accepted when a static range proof bounds its byte interval clear of
+the 8-byte pointer field — covering bounded pointer-cursor and indexed loops
+such as byte-wise zeroing over a neighbouring struct (`for (i = 0; i < 144;
+++i) p[i] = 0`, #218) as well as masked offsets. Unbounded or overlapping
+dynamic writes into the same frame remain refused.
 
 ## Native AOT linkage
 

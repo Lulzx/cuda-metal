@@ -408,11 +408,117 @@ bool two_record_parameters() {
     return ok;
 }
 
+// #218: a byte-wise zeroing loop over a neighbouring struct in the same stack
+// frame as the record holding a pointer field. Disjoint loops must compile;
+// loops whose byte range reaches the pointer cell (or whose != bound is not
+// divisible by the step) must still be refused.
+std::string same_frame_loop_fixture(const std::string& loop_kind, int limit) {
+    std::string source = R"ptx(.version 7.1
+.target sm_80
+.address_size 64
+.func (.param .b32 result) read_record(.param .b64 request) {
+ .reg .b64 %base, %record, %pointer, %length;
+ .reg .b32 %value;
+ .reg .pred %empty;
+ ld.param.b64 %base, [request];
+ cvta.to.local.u64 %record, %base;
+ ld.local.b64 %length, [%record+16];
+ ld.local.b64 %pointer, [%record+8];
+ mov.u32 %value, 0;
+ setp.eq.u64 %empty, %length, 0;
+ @%empty bra DONE;
+ ld.b8 %value, [%pointer];
+DONE:
+ st.param.b32 [result], %value;
+ ret;
+}
+.visible .entry probe(.param .u64 .ptr .global output) {
+ .local .align 16 .b8 depot[256];
+ .reg .b64 %base, %record, %payload, %output, %cursor, %end, %off, %addr;
+ .reg .b32 %i, %value;
+ .reg .pred %more;
+ .param .b64 argument;
+ .param .b32 answer;
+ ld.param.u64 %output, [output];
+ mov.u64 %base, depot;
+ add.u64 %payload, %base, 240;
+ st.local.u8 [%payload], 97;
+ add.u64 %record, %base, 160;
+ st.local.b64 [%record+8], %payload;
+ st.local.b64 [%record+16], 1;
+)ptx";
+    if (loop_kind == "cursor-counter") {
+        source += " mov.b64 %cursor, %base;\n mov.u32 %i, 0;\nLOOP:\n"
+                  " st.local.u8 [%cursor], 0;\n"
+                  " add.u64 %cursor, %cursor, 1;\n"
+                  " add.u32 %i, %i, 1;\n"
+                  " setp.lt.u32 %more, %i, " + std::to_string(limit) + ";\n"
+                  " @%more bra LOOP;\n";
+    } else if (loop_kind == "indexed") {
+        source += " mov.u32 %i, 0;\nLOOP:\n"
+                  " cvt.u64.u32 %off, %i;\n"
+                  " add.u64 %addr, %base, %off;\n"
+                  " st.local.u8 [%addr], 0;\n"
+                  " add.u32 %i, %i, 1;\n"
+                  " setp.lt.u32 %more, %i, " + std::to_string(limit) + ";\n"
+                  " @%more bra LOOP;\n";
+    } else if (loop_kind == "cursor-end") {
+        source += " mov.b64 %cursor, %base;\n"
+                  " add.u64 %end, %base, " + std::to_string(limit) + ";\nLOOP:\n"
+                  " st.local.u8 [%cursor], 0;\n"
+                  " add.u64 %cursor, %cursor, 1;\n"
+                  " setp.lt.u64 %more, %cursor, %end;\n"
+                  " @%more bra LOOP;\n";
+    } else if (loop_kind == "cursor-ne-bad-step") {
+        source += " mov.b64 %cursor, %base;\n"
+                  " add.u64 %end, %base, " + std::to_string(limit) + ";\nLOOP:\n"
+                  " st.local.u32 [%cursor], 0;\n"
+                  " add.u64 %cursor, %cursor, 4;\n"
+                  " setp.ne.u64 %more, %cursor, %end;\n"
+                  " @%more bra LOOP;\n";
+    }
+    source += R"ptx( st.param.b64 [argument], %record;
+ call.uni (answer), read_record, (argument);
+ ld.param.b32 %value, [answer];
+ st.global.u32 [%output], %value;
+ ret;
+}
+)ptx";
+    return source;
+}
+
+bool same_frame_zeroing_loops() {
+    bool ok = true;
+    for (const std::string kind : {"cursor-counter", "indexed", "cursor-end"}) {
+        const auto compiled = metal::compile_ptx_to_msl(same_frame_loop_fixture(kind, 144),
+                                                        {.entry_name = "probe"});
+        ok &= expect(compiled.ok, "disjoint same-frame " + kind + " loop proves clear: " + compiled.error);
+    }
+    for (const std::string kind : {"cursor-counter", "indexed", "cursor-end"}) {
+        // depot[0..169) touches byte 168, the first byte of [%record+8].
+        const auto compiled = metal::compile_ptx_to_msl(same_frame_loop_fixture(kind, 169),
+                                                        {.entry_name = "probe"});
+        ok &= expect(!compiled.ok &&
+                         compiled.error.find("private helper pointer field proof") != std::string::npos,
+                     "overlapping same-frame " + kind + " loop still refuses: " + compiled.error);
+    }
+    {
+        // step=4 with != 142 never hits 142; must refuse.
+        const auto compiled = metal::compile_ptx_to_msl(same_frame_loop_fixture("cursor-ne-bad-step", 142),
+                                                        {.entry_name = "probe"});
+        ok &= expect(!compiled.ok &&
+                         compiled.error.find("private helper pointer field proof") != std::string::npos,
+                     "non-divisible != bound still refuses: " + compiled.error);
+    }
+    return ok;
+}
+
 } // namespace
 
 int main() {
     bool ok = record_contexts();
     ok &= two_record_parameters();
+    ok &= same_frame_zeroing_loops();
     for (const std::string kind : {"private", "device", "constant"}) {
         ok &= positive(kind);
         ok &= positive(kind, "offset-copy");

@@ -336,6 +336,102 @@ MslFunction make_warp_aggregated_atomic_minmax_helper(const std::string& operati
     return helper;
 }
 
+MslFunction make_bit_op_helper(const std::string& builtin) {
+    const MslType u32 = MslType::uint(32);
+    const MslType u64 = MslType::uint(64);
+    const auto lit32 = [&](std::uint32_t v) { return MslExpression::literal(std::to_string(v) + "u", u32); };
+    const auto lit64 = [&](std::uint64_t v) { return MslExpression::literal(std::to_string(v) + "ul", u64); };
+    const auto id32 = [&](std::string n) { return MslExpression::identifier(std::move(n), u32); };
+    const auto id64 = [&](std::string n) { return MslExpression::identifier(std::move(n), u64); };
+    const auto bin32 = [&](std::string op, MslExpr l, MslExpr r) {
+        return MslExpression::binary(std::move(op), std::move(l), std::move(r), u32);
+    };
+    const auto bin64 = [&](std::string op, MslExpr l, MslExpr r) {
+        return MslExpression::binary(std::move(op), std::move(l), std::move(r), u64);
+    };
+    MslFunction fn;
+    fn.internal_linkage = true;
+    if (builtin == "__cumetal_prmt_b32") {
+        fn.name = "cm_prmt_b32";
+        fn.return_type = u32;
+        fn.parameters = {{u32, "a", {}}, {u32, "b", {}}, {u32, "sel", {}}};
+        const MslExpr packed = bin64("|",
+            bin64("<<", MslExpression::cast(u64, id32("b")), lit64(32)),
+            MslExpression::cast(u64, id32("a")));
+        fn.statements.push_back(MslStatement::variable(u64, "packed", packed, true));
+        fn.statements.push_back(MslStatement::variable(u32, "out", lit32(0)));
+        fn.statements.push_back(MslStatement::variable(u32, "lane", lit32(0)));
+        const MslExpr nibble = bin32("&", bin32(">>", id32("sel"), bin32("*", id32("lane"), lit32(4))), lit32(15));
+        const MslExpr idx_shift = MslExpression::cast(u64, bin32("*", bin32("&", id32("nibble"), lit32(7)), lit32(8)));
+        const MslExpr byte_val = MslExpression::cast(u32, bin64("&", bin64(">>", id64("packed"), idx_shift), lit64(255)));
+        const MslExpr sign_rep = bin32("*", bin32(">>", id32("byte_val"), lit32(7)), lit32(255));
+        const MslExpr is_sign = MslExpression::binary("!=", bin32("&", id32("nibble"), lit32(8)), lit32(0), MslType::boolean());
+        const MslExpr selected = MslExpression::conditional(is_sign, sign_rep, id32("byte_val"), u32);
+        std::vector<MslStmt> body;
+        body.push_back(MslStatement::variable(u32, "nibble", nibble, true));
+        body.push_back(MslStatement::variable(u32, "byte_val", byte_val, true));
+        body.push_back(MslStatement::variable(u32, "selected", selected, true));
+        body.push_back(MslStatement::assignment(id32("out"),
+            bin32("|", id32("out"), bin32("<<", id32("selected"), bin32("*", id32("lane"), lit32(8))))));
+        body.push_back(MslStatement::assignment(id32("lane"), bin32("+", id32("lane"), lit32(1))));
+        fn.statements.push_back(MslStatement::while_statement(
+            MslExpression::binary("<", id32("lane"), lit32(4), MslType::boolean()), std::move(body)));
+        fn.statements.push_back(MslStatement::return_statement(id32("out")));
+        return fn;
+    }
+    if (builtin == "__cumetal_bfi_b32" || builtin == "__cumetal_bfi_b64") {
+        const bool is64 = builtin == "__cumetal_bfi_b64";
+        const MslType T = is64 ? u64 : u32;
+        const std::uint32_t W = is64 ? 64u : 32u;
+        const auto litT = [&](std::uint64_t v) { return is64 ? lit64(v) : lit32(static_cast<std::uint32_t>(v)); };
+        const auto idT = [&](std::string n) { return MslExpression::identifier(std::move(n), T); };
+        const auto binT = [&](std::string op, MslExpr l, MslExpr r) {
+            return MslExpression::binary(std::move(op), std::move(l), std::move(r), T);
+        };
+        fn.name = is64 ? "cm_bfi_b64" : "cm_bfi_b32";
+        fn.return_type = T;
+        fn.parameters = {{T, "a", {}}, {T, "b", {}}, {u32, "pos", {}}, {u32, "len", {}}};
+        fn.statements.push_back(MslStatement::variable(u32, "p", bin32("&", id32("pos"), lit32(255)), true));
+        fn.statements.push_back(MslStatement::variable(u32, "l", bin32("&", id32("len"), lit32(255)), true));
+        const MslExpr oob = MslExpression::binary("||",
+            MslExpression::binary(">=", id32("p"), lit32(W), MslType::boolean()),
+            MslExpression::binary("==", id32("l"), lit32(0), MslType::boolean()),
+            MslType::boolean());
+        fn.statements.push_back(MslStatement::if_statement(oob, {MslStatement::return_statement(idT("b"))}));
+        const MslExpr safe_l = MslExpression::cast(T, bin32("&", id32("l"), lit32(W - 1)));
+        const MslExpr safe_p = MslExpression::cast(T, bin32("&", id32("p"), lit32(W - 1)));
+        const MslExpr all_ones = litT(is64 ? ~std::uint64_t{0} : std::uint64_t{0xffffffffu});
+        const MslExpr short_mask = binT("-", binT("<<", litT(1), safe_l), litT(1));
+        const MslExpr low_mask = MslExpression::conditional(
+            MslExpression::binary(">=", id32("l"), lit32(W), MslType::boolean()),
+            all_ones, short_mask, T);
+        fn.statements.push_back(MslStatement::variable(T, "mask", binT("<<", low_mask, safe_p), true));
+        const MslExpr retained = binT("&", idT("b"), MslExpression::unary("~", idT("mask"), T));
+        const MslExpr inserted = binT("&", binT("<<", idT("a"), safe_p), idT("mask"));
+        fn.statements.push_back(MslStatement::return_statement(binT("|", retained, inserted)));
+        return fn;
+    }
+    const bool left = builtin.find("_l_") != std::string::npos;
+    const bool clamp = builtin.find("_clamp_") != std::string::npos;
+    fn.name = "cm" + builtin.substr(std::string("__cumetal").size());
+    fn.return_type = u32;
+    fn.parameters = {{u32, "a", {}}, {u32, "b", {}}, {u32, "count", {}}};
+    const MslExpr packed = bin64("|",
+        bin64("<<", MslExpression::cast(u64, id32("b")), lit64(32)),
+        MslExpression::cast(u64, id32("a")));
+    fn.statements.push_back(MslStatement::variable(u64, "packed", packed, true));
+    const MslExpr shift = clamp
+        ? MslExpression::conditional(MslExpression::binary(">", id32("count"), lit32(32), MslType::boolean()),
+                                     lit32(32), id32("count"), u32)
+        : bin32("&", id32("count"), lit32(31));
+    const MslExpr s64 = MslExpression::cast(u64, shift);
+    const MslExpr shifted = left
+        ? bin64(">>", bin64("<<", id64("packed"), s64), lit64(32))
+        : bin64(">>", id64("packed"), s64);
+    fn.statements.push_back(MslStatement::return_statement(MslExpression::cast(u32, shifted)));
+    return fn;
+}
+
 MslFunction make_device_clock_helper() {
     const MslType atomic_uint = atomic_uint_type();
     const MslType pointer =
@@ -2176,6 +2272,452 @@ private:
         }
         return true;
     }
+    struct OffsetRange {
+        __int128 lo = 0;
+        __int128 hi = 0;
+    };
+    struct AddressRange {
+        ir::ValueId root = 0;
+        __int128 lo = 0;
+        __int128 hi = 0;
+    };
+    static std::uint64_t store_write_bytes(const ir::Operation& event) {
+        if (event.opcode != ir::OpCode::kStore || event.operands.size() < 2) return 8;
+        const auto& source = event.operands[1];
+        std::uint64_t bytes = source.type.is_pointer() ? 8u : source.type.bit_width / 8;
+        if (const auto opcode = event.attributes.find("ptx_opcode");
+            opcode != event.attributes.end()) {
+            const auto dot = opcode->second.rfind('.');
+            const auto suffix = dot == std::string::npos ? std::string{} : opcode->second.substr(dot + 1);
+            bytes = 0;
+            if (suffix.size() >= 2 && std::string("busf").find(suffix.front()) != std::string::npos) {
+                const auto bits = suffix.substr(1);
+                if (bits == "8") bytes = 1;
+                else if (bits == "16") bytes = 2;
+                else if (bits == "32") bytes = 4;
+                else if (bits == "64") bytes = 8;
+            }
+        }
+        return bytes;
+    }
+    std::optional<std::int64_t> int_literal(const ir::Operand& operand, unsigned depth = 0) {
+        if (!charge() || depth > 16) return std::nullopt;
+        if (operand.kind == ir::OperandKind::kImmediate &&
+            operand.type.kind == ir::TypeKind::kInteger &&
+            (operand.type.bit_width == 32 || operand.type.bit_width == 64)) {
+            try {
+                std::size_t used = 0;
+                const auto value = std::stoll(operand.text, &used, 0);
+                if (used == operand.text.size()) return value;
+            } catch (...) {}
+        } else if (operand.kind == ir::OperandKind::kValue && definitions_.contains(operand.value)) {
+            const auto& operation = operation_at(definitions_.at(operand.value));
+            if (operation.operands.size() == 1 && operation.result_types.size() == 1 &&
+                !operation.attributes.contains("guard_operand")) {
+                const auto& source = operation.operands.front();
+                const auto opcode = operation.attributes.find("ptx_opcode");
+                const bool same_int = source.type.kind == ir::TypeKind::kInteger &&
+                    source.type == operation.result_types.front() &&
+                    (source.type.bit_width == 32 || source.type.bit_width == 64);
+                const bool scalar_copy = operation.opcode == ir::OpCode::kConvert && same_int &&
+                    opcode != operation.attributes.end() &&
+                    (opcode->second == "mov.b64" || opcode->second == "mov.u64" || opcode->second == "mov.s64" ||
+                     opcode->second == "mov.b32" || opcode->second == "mov.u32" || opcode->second == "mov.s32");
+                const bool constant = operation.opcode == ir::OpCode::kConstant && same_int;
+                if (constant || scalar_copy) return int_literal(source, depth + 1);
+            }
+        }
+        return std::nullopt;
+    }
+    // Extract a canonical comparison `(lhs_val, pred, rhs_const)` from a
+    // conditional branch predicate, normalizing flipped operand order and
+    // negated branch polarity so `true` means "keep looping / enter body".
+    struct NormalizedCmp {
+        ir::ValueId lhs = 0;
+        std::string pred;  // "lt", "le", "gt", "ge", "eq", "ne"
+        ir::Operand rhs;
+        bool is_signed = false;
+    };
+    static std::string flip_pred(std::string_view p) {
+        if (p == "lt") return "gt";
+        if (p == "le") return "ge";
+        if (p == "gt") return "lt";
+        if (p == "ge") return "le";
+        return std::string(p);
+    }
+    static std::string invert_pred(std::string_view p) {
+        if (p == "lt") return "ge";
+        if (p == "le") return "gt";
+        if (p == "gt") return "le";
+        if (p == "ge") return "lt";
+        if (p == "eq") return "ne";
+        if (p == "ne") return "eq";
+        return {};
+    }
+    std::optional<NormalizedCmp> match_branch_cmp(const ir::Operation& term, bool want_true,
+                                                  ir::ValueId target_value) {
+        if (term.opcode != ir::OpCode::kCondBranch || term.operands.empty()) return std::nullopt;
+        const auto& cond = term.operands[0];
+        if (cond.kind != ir::OperandKind::kValue || !definitions_.contains(cond.value)) return std::nullopt;
+        const auto& cmp = operation_at(definitions_.at(cond.value));
+        if (cmp.opcode != ir::OpCode::kCompare || cmp.operands.size() != 2) return std::nullopt;
+        const auto pred_it = cmp.attributes.find("predicate");
+        if (pred_it == cmp.attributes.end()) return std::nullopt;
+        std::string pred = pred_it->second;
+        if (!want_true) {
+            pred = invert_pred(pred);
+            if (pred.empty()) return std::nullopt;
+        }
+        bool is_signed = false;
+        if (const auto s = cmp.attributes.find("signed"); s != cmp.attributes.end() && s->second == "true")
+            is_signed = true;
+        if (const auto op = cmp.attributes.find("ptx_opcode"); op != cmp.attributes.end()) {
+            if (op->second.find(".s32") != std::string::npos || op->second.find(".s64") != std::string::npos)
+                is_signed = true;
+        }
+        if (cmp.operands[0].kind == ir::OperandKind::kValue && cmp.operands[0].value == target_value) {
+            return NormalizedCmp{target_value, pred, cmp.operands[1], is_signed};
+        }
+        if (cmp.operands[1].kind == ir::OperandKind::kValue && cmp.operands[1].value == target_value) {
+            return NormalizedCmp{target_value, flip_pred(pred), cmp.operands[0], is_signed};
+        }
+        return std::nullopt;
+    }
+    // Given an induction variable `iv` starting at `c0` with non-zero constant
+    // `step` and latch-update `step_val`, compute the maximum number of
+    // backedges taken (0 = executes once and exits).
+    std::optional<__int128> max_backedges_for_iv(std::size_t f, std::size_t header_block,
+                                                 std::size_t use_block, ir::ValueId iv,
+                                                 __int128 c0, __int128 step,
+                                                 std::size_t backedge_block,
+                                                 ir::ValueId step_val,
+                                                 bool is_pointer,
+                                                 ir::ValueId ptr_root = 0) {
+        const auto& fn = module_.functions[f];
+        const auto eval_bound = [&](const ir::Operand& rhs) -> std::optional<__int128> {
+            if (is_pointer) {
+                const auto addr = address_of(rhs);
+                if (!addr || addr->root != ptr_root) return std::nullopt;
+                return addr->offset;
+            }
+            const auto lit = int_literal(rhs);
+            if (!lit) return std::nullopt;
+            return *lit;
+        };
+        const auto solve_continue = [&](const std::string& pred, __int128 limit,
+                                        bool check_step_val) -> std::optional<__int128> {
+            // If check_step_val is true (latch tests `step_val < limit` to jump
+            // back to header), `k` backedges are taken iff `c0 + k*step`
+            // satisfies the condition for all 1..k.
+            // If check_step_val is false (header tests `iv < limit` to enter
+            // body), body executes for `iv = c0 + k*step` satisfying the
+            // condition, so max `k` is the largest `k >= 0` satisfying it.
+            if (step > 0) {
+                if (pred == "lt") {
+                    if (limit <= c0) return check_step_val ? std::optional<__int128>{0} : std::nullopt;
+                    const __int128 last = limit - 1;
+                    return (last - c0) / step;
+                }
+                if (pred == "le") {
+                    if (limit < c0) return check_step_val ? std::optional<__int128>{0} : std::nullopt;
+                    return (limit - c0) / step;
+                }
+                if (pred == "ne") {
+                    if (limit <= c0 || (limit - c0) % step != 0) return std::nullopt;
+                    const __int128 trips = (limit - c0) / step;
+                    return trips - 1;
+                }
+            } else if (step < 0) {
+                const __int128 dec = -step;
+                if (pred == "gt") {
+                    if (limit >= c0) return check_step_val ? std::optional<__int128>{0} : std::nullopt;
+                    const __int128 last = limit + 1;
+                    return (c0 - last) / dec;
+                }
+                if (pred == "ge") {
+                    if (limit > c0) return check_step_val ? std::optional<__int128>{0} : std::nullopt;
+                    return (c0 - limit) / dec;
+                }
+                if (pred == "ne") {
+                    if (limit >= c0 || (c0 - limit) % dec != 0) return std::nullopt;
+                    const __int128 trips = (c0 - limit) / dec;
+                    return trips - 1;
+                }
+            }
+            return std::nullopt;
+        };
+        // 1. Latch-tested loop: backedge_block conditionally jumps to header_block.
+        const auto& latch_ops = fn.blocks[backedge_block].operations;
+        if (!latch_ops.empty() && latch_ops.back().opcode == ir::OpCode::kCondBranch &&
+            latch_ops.back().successors.size() == 2) {
+            const auto& term = latch_ops.back();
+            const bool true_to_header = term.successors[0].block == fn.blocks[header_block].id;
+            const bool false_to_header = term.successors[1].block == fn.blocks[header_block].id;
+            if (true_to_header != false_to_header) {
+                if (const auto cmp = match_branch_cmp(term, true_to_header, step_val)) {
+                    if (const auto limit = eval_bound(cmp->rhs)) {
+                        // Guard against unsigned wraparound on signed negative c0.
+                        if (is_pointer || cmp->is_signed || (c0 >= 0 && *limit >= 0)) {
+                            if (const auto k = solve_continue(cmp->pred, *limit, true)) return k;
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Header-tested loop: header_block conditionally enters use_block.
+        if (use_block != header_block) {
+            const auto& hdr_ops = fn.blocks[header_block].operations;
+            if (!hdr_ops.empty() && hdr_ops.back().opcode == ir::OpCode::kCondBranch &&
+                hdr_ops.back().successors.size() == 2) {
+                const auto& term = hdr_ops.back();
+                const bool true_to_use = term.successors[0].block == fn.blocks[use_block].id;
+                const bool false_to_use = term.successors[1].block == fn.blocks[use_block].id;
+                if (true_to_use != false_to_use) {
+                    if (const auto cmp = match_branch_cmp(term, true_to_use, iv)) {
+                        if (const auto limit = eval_bound(cmp->rhs)) {
+                            if (is_pointer || cmp->is_signed || (c0 >= 0 && *limit >= 0)) {
+                                if (const auto k = solve_continue(cmp->pred, *limit, false)) return k;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return std::nullopt;
+    }
+    struct ScalarIvInfo {
+        ir::ValueId iv = 0;
+        __int128 c0 = 0;
+        __int128 step = 0;
+        std::size_t backedge_block = 0;
+        ir::ValueId step_val = 0;
+    };
+    std::optional<ScalarIvInfo> match_scalar_iv(std::size_t f, std::size_t header_block,
+                                                std::size_t arg_index) {
+        const auto& fn = module_.functions[f];
+        const auto& block = fn.blocks[header_block];
+        if (arg_index >= block.arguments.size()) return std::nullopt;
+        const auto iv = block.arguments[arg_index].value;
+        const auto& type = block.arguments[arg_index].type;
+        if (type.kind != ir::TypeKind::kInteger || (type.bit_width != 32 && type.bit_width != 64))
+            return std::nullopt;
+        std::optional<__int128> c0;
+        std::optional<std::pair<std::size_t, std::pair<ir::ValueId, __int128>>> backedge;
+        for (const auto pred : predecessors_[f][header_block]) {
+            const auto& term = fn.blocks[pred].operations.back();
+            for (const auto& edge : term.successors) {
+                if (edge.block != block.id || arg_index >= edge.arguments.size()) continue;
+                const auto incoming = edge.arguments[arg_index];
+                if (definitions_.contains(incoming)) {
+                    const auto& op = operation_at(definitions_.at(incoming));
+                    if (!op.attributes.contains("guard_operand") && op.operands.size() == 2 &&
+                        (op.opcode == ir::OpCode::kAdd || op.opcode == ir::OpCode::kSub)) {
+                        std::optional<__int128> step;
+                        if (op.operands[0].kind == ir::OperandKind::kValue && op.operands[0].value == iv) {
+                            if (const auto lit = int_literal(op.operands[1]))
+                                step = op.opcode == ir::OpCode::kAdd ? *lit : -static_cast<__int128>(*lit);
+                        } else if (op.opcode == ir::OpCode::kAdd &&
+                                   op.operands[1].kind == ir::OperandKind::kValue && op.operands[1].value == iv) {
+                            if (const auto lit = int_literal(op.operands[0])) step = *lit;
+                        }
+                        if (step && *step != 0) {
+                            if (backedge) return std::nullopt;
+                            backedge = {pred, {incoming, *step}};
+                            continue;
+                        }
+                    }
+                }
+                const auto lit = int_literal(ir::Operand::value_ref(incoming, type));
+                if (!lit) return std::nullopt;
+                if (c0 && *c0 != *lit) return std::nullopt;
+                c0 = *lit;
+            }
+        }
+        if (!c0 || !backedge) return std::nullopt;
+        return ScalarIvInfo{iv, *c0, backedge->second.second, backedge->first, backedge->second.first};
+    }
+    std::optional<OffsetRange> scalar_range_of(const ir::Operand& operand, std::size_t f,
+                                               std::size_t use_block, unsigned depth = 0) {
+        if (!charge() || depth > 16) return std::nullopt;
+        if (const auto lit = int_literal(operand)) return OffsetRange{*lit, *lit};
+        if (operand.kind != ir::OperandKind::kValue || operand.type.kind != ir::TypeKind::kInteger)
+            return std::nullopt;
+        const auto value = operand.value;
+        const auto bits = operand.type.bit_width;
+        if (bits != 32 && bits != 64) return std::nullopt;
+        if (definitions_.contains(value)) {
+            const auto& op = operation_at(definitions_.at(value));
+            if (op.attributes.contains("guard_operand")) return std::nullopt;
+            if (op.opcode == ir::OpCode::kBitAnd && op.operands.size() == 2) {
+                for (int side = 0; side < 2; ++side) {
+                    if (const auto mask = int_literal(op.operands[side]); mask && *mask >= 0) {
+                        return OffsetRange{0, *mask};
+                    }
+                }
+            } else if (op.opcode == ir::OpCode::kConvert && op.operands.size() == 1) {
+                const auto& src = op.operands[0];
+                const auto ptx_it = op.attributes.find("ptx_opcode");
+                const std::string_view ptx_op = ptx_it != op.attributes.end() ? std::string_view(ptx_it->second) : "";
+                const bool exact_copy = src.type == operand.type &&
+                    (ptx_op == "mov.b64" || ptx_op == "mov.u64" || ptx_op == "mov.s64" ||
+                     ptx_op == "mov.b32" || ptx_op == "mov.u32" || ptx_op == "mov.s32");
+                const bool widening = src.type.kind == ir::TypeKind::kInteger &&
+                    src.type.bit_width < bits &&
+                    (ptx_op.starts_with("cvt.u64.u") || ptx_op.starts_with("cvt.s64.u") ||
+                     ptx_op.starts_with("cvt.s64.s") || ptx_op.starts_with("cvt.u32.u"));
+                if (exact_copy || widening) {
+                    const auto r = scalar_range_of(src, f, use_block, depth + 1);
+                    if (r && (exact_copy || r->lo >= 0)) return r;
+                }
+            } else if ((op.opcode == ir::OpCode::kAdd || op.opcode == ir::OpCode::kSub) &&
+                       op.operands.size() == 2) {
+                const auto a = scalar_range_of(op.operands[0], f, use_block, depth + 1);
+                const auto b = scalar_range_of(op.operands[1], f, use_block, depth + 1);
+                if (a && b) {
+                    const __int128 max_u = (static_cast<__int128>(1) << bits) - 1;
+                    if (op.opcode == ir::OpCode::kAdd && a->lo >= 0 && b->lo >= 0 && a->hi + b->hi <= max_u) {
+                        return OffsetRange{a->lo + b->lo, a->hi + b->hi};
+                    }
+                    if (op.opcode == ir::OpCode::kSub && a->lo >= b->hi && b->lo >= 0 && a->hi <= max_u) {
+                        return OffsetRange{a->lo - b->hi, a->hi - b->lo};
+                    }
+                }
+            } else if (op.opcode == ir::OpCode::kMul && op.operands.size() == 2) {
+                const auto a = scalar_range_of(op.operands[0], f, use_block, depth + 1);
+                const auto b = scalar_range_of(op.operands[1], f, use_block, depth + 1);
+                const __int128 max_u = (static_cast<__int128>(1) << bits) - 1;
+                if (a && b && a->lo >= 0 && b->lo >= 0 && a->hi <= max_u && b->hi <= max_u &&
+                    (b->hi == 0 || a->hi <= max_u / b->hi)) {
+                    return OffsetRange{a->lo * b->lo, a->hi * b->hi};
+                }
+            } else if (op.opcode == ir::OpCode::kShiftLeft && op.operands.size() == 2) {
+                const auto a = scalar_range_of(op.operands[0], f, use_block, depth + 1);
+                const auto s = int_literal(op.operands[1]);
+                if (a && s && *s >= 0 && *s < static_cast<std::int64_t>(bits) && a->lo >= 0) {
+                    const __int128 max_u = (static_cast<__int128>(1) << bits) - 1;
+                    if ((a->hi << *s) <= max_u) return OffsetRange{a->lo << *s, a->hi << *s};
+                }
+            } else if (op.opcode == ir::OpCode::kSelect && op.operands.size() == 3) {
+                const auto a = scalar_range_of(op.operands[1], f, use_block, depth + 1);
+                const auto b = scalar_range_of(op.operands[2], f, use_block, depth + 1);
+                if (a && b) return OffsetRange{std::min(a->lo, b->lo), std::max(a->hi, b->hi)};
+            }
+        } else if (joins_.contains(value)) {
+            const auto join = joins_.at(value);
+            if (join.function == f) {
+                if (const auto info = match_scalar_iv(f, join.block, join.operation)) {
+                    if (const auto k = max_backedges_for_iv(f, join.block, use_block, info->iv, info->c0,
+                                                            info->step, info->backedge_block, info->step_val,
+                                                            false)) {
+                        const __int128 end = info->c0 + (*k) * info->step;
+                        return OffsetRange{std::min(info->c0, end), std::max(info->c0, end)};
+                    }
+                }
+            }
+        }
+        return std::nullopt;
+    }
+    std::optional<AddressRange> address_range_of(const ir::Operand& operand, std::size_t f,
+                                                 std::size_t use_block, unsigned depth = 0) {
+        if (!charge() || depth > 16 || operand.kind != ir::OperandKind::kValue || !operand.type.is_pointer())
+            return std::nullopt;
+        if (const auto exact = address_of(operand)) {
+            return AddressRange{exact->root, exact->offset, exact->offset};
+        }
+        const auto value = operand.value;
+        if (definitions_.contains(value)) {
+            const auto& op = operation_at(definitions_.at(value));
+            if (op.attributes.contains("guard_operand") || op.operands.empty()) return std::nullopt;
+            if (op.opcode == ir::OpCode::kConvert || op.opcode == ir::OpCode::kAddressSpaceCast ||
+                op.opcode == ir::OpCode::kParameter) {
+                return address_range_of(op.operands.front(), f, use_block, depth + 1);
+            }
+            if (op.opcode == ir::OpCode::kSelect && op.operands.size() == 3) {
+                const auto a = address_range_of(op.operands[1], f, use_block, depth + 1);
+                const auto b = address_range_of(op.operands[2], f, use_block, depth + 1);
+                if (a && b && a->root == b->root)
+                    return AddressRange{a->root, std::min(a->lo, b->lo), std::max(a->hi, b->hi)};
+                return std::nullopt;
+            }
+            if (op.opcode == ir::OpCode::kPointerOffset && op.operands.size() == 2) {
+                const auto* pointee = op.operands.front().type.pointee();
+                const bool bytes = (op.attributes.contains("offset_unit") &&
+                    op.attributes.at("offset_unit") == "bytes") ||
+                    (pointee && pointee->kind == ir::TypeKind::kInteger && pointee->bit_width == 8);
+                if (!bytes) return std::nullopt;
+                const auto base = address_range_of(op.operands.front(), f, use_block, depth + 1);
+                const auto off = scalar_range_of(op.operands[1], f, use_block, depth + 1);
+                if (!base || !off) return std::nullopt;
+                const bool subtract = op.attributes.contains("offset_direction") &&
+                    op.attributes.at("offset_direction") == "subtract";
+                if (subtract) {
+                    return AddressRange{base->root, base->lo - off->hi, base->hi - off->lo};
+                }
+                return AddressRange{base->root, base->lo + off->lo, base->hi + off->hi};
+            }
+        } else if (joins_.contains(value)) {
+            const auto join = joins_.at(value);
+            if (join.function != f) return std::nullopt;
+            const auto& fn = module_.functions[f];
+            const auto& hdr = fn.blocks[join.block];
+            std::optional<Address> init_addr;
+            std::optional<std::tuple<std::size_t, ir::ValueId, __int128>> backedge;
+            for (const auto pred : predecessors_[f][join.block]) {
+                const auto& term = fn.blocks[pred].operations.back();
+                for (const auto& edge : term.successors) {
+                    if (edge.block != hdr.id || join.operation >= edge.arguments.size()) continue;
+                    const auto incoming = edge.arguments[join.operation];
+                    if (definitions_.contains(incoming)) {
+                        const auto& op = operation_at(definitions_.at(incoming));
+                        if (!op.attributes.contains("guard_operand") &&
+                            op.opcode == ir::OpCode::kPointerOffset && op.operands.size() == 2 &&
+                            op.operands[0].kind == ir::OperandKind::kValue && op.operands[0].value == value) {
+                            const auto* pointee = op.operands[0].type.pointee();
+                            const bool bytes = (op.attributes.contains("offset_unit") &&
+                                op.attributes.at("offset_unit") == "bytes") ||
+                                (pointee && pointee->kind == ir::TypeKind::kInteger && pointee->bit_width == 8);
+                            if (bytes) {
+                                if (const auto step = literal(op.operands[1]); step && *step != 0) {
+                                    const bool subtract = op.attributes.contains("offset_direction") &&
+                                        op.attributes.at("offset_direction") == "subtract";
+                                    const __int128 delta = subtract ? -static_cast<__int128>(*step) : *step;
+                                    if (backedge) return std::nullopt;
+                                    backedge = {pred, incoming, delta};
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    const auto addr = address_of(ir::Operand::value_ref(incoming, operand.type));
+                    if (!addr) return std::nullopt;
+                    if (init_addr && *init_addr != *addr) return std::nullopt;
+                    init_addr = addr;
+                }
+            }
+            if (!init_addr || !backedge) return std::nullopt;
+            const auto [be_block, next_ptr, step] = *backedge;
+            // 1. Direct pointer bound on the loop latch or header.
+            if (const auto k = max_backedges_for_iv(f, join.block, use_block, value, init_addr->offset,
+                                                    step, be_block, next_ptr, true, init_addr->root)) {
+                const __int128 end = init_addr->offset + (*k) * step;
+                return AddressRange{init_addr->root, std::min<__int128>(init_addr->offset, end),
+                                    std::max<__int128>(init_addr->offset, end)};
+            }
+            // 2. Co-iterating scalar induction variable in the same loop header.
+            for (std::size_t a = 0; a < hdr.arguments.size(); ++a) {
+                if (a == join.operation) continue;
+                const auto iv = match_scalar_iv(f, join.block, a);
+                if (!iv || iv->backedge_block != be_block) continue;
+                if (const auto k = max_backedges_for_iv(f, join.block, use_block, iv->iv, iv->c0,
+                                                        iv->step, iv->backedge_block, iv->step_val, false)) {
+                    const __int128 end = init_addr->offset + (*k) * step;
+                    return AddressRange{init_addr->root, std::min<__int128>(init_addr->offset, end),
+                                        std::max<__int128>(init_addr->offset, end)};
+                }
+            }
+        }
+        return std::nullopt;
+    }
     bool prove(Location start, Address field, ir::ValueId loaded,
                std::optional<Location> selected_caller = {}, bool require_zero = false) {
         using State = std::tuple<std::size_t, std::size_t, std::size_t, ir::ValueId, std::int64_t>;
@@ -2214,6 +2756,31 @@ private:
                     // same object's unknown offsets remain potential clobbers.
                     const auto allocation = allocation_root_of(event.operands.front());
                     if (allocation && *allocation != root) continue;
+                    // Bounded dynamic writes (e.g. a byte-wise zeroing loop
+                    // over a neighbouring struct in the same stack frame, #218)
+                    // are provably disjoint when their byte range clears
+                    // [offset, offset + 8).
+                    if (const auto range = address_range_of(event.operands.front(), f, b)) {
+                        const auto write_bytes = store_write_bytes(event);
+                        if (write_bytes > 0) {
+                            if (range->root == root) {
+                                if (range->lo >= static_cast<__int128>(offset) + 8 ||
+                                    range->hi + write_bytes <= offset) {
+                                    continue;
+                                }
+                            } else if (allocations_.contains(range->root) || allocations_.contains(root)) {
+                                continue;
+                            } else if (range->lo >= INT64_MIN && range->lo <= INT64_MAX &&
+                                       range->hi >= range->lo &&
+                                       range->hi - range->lo + write_bytes <= UINT64_MAX) {
+                                if (roots_disjoint(f, range->root, std::int64_t(range->lo),
+                                                   std::uint64_t(range->hi - range->lo + write_bytes),
+                                                   root, offset, 8)) {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     // The importer put a runtime guard in front of this store
                     // that traps before it can overlap any listed cell of its
                     // own depot (see insert_private_store_guards).
@@ -4818,6 +5385,32 @@ struct AstLowerer {
                     operation,
                     MslExpression::bitcast(lower_result_type(operation),
                                            std::move(permuted)));
+            }
+            if (callee->second == "__cumetal_prmt_b32" ||
+                callee->second == "__cumetal_bfi_b32" ||
+                callee->second == "__cumetal_bfi_b64" ||
+                callee->second == "__cumetal_shf_l_wrap_b32" ||
+                callee->second == "__cumetal_shf_r_wrap_b32" ||
+                callee->second == "__cumetal_shf_l_clamp_b32" ||
+                callee->second == "__cumetal_shf_r_clamp_b32") {
+                const bool is_bfi = callee->second.starts_with("__cumetal_bfi_");
+                const std::size_t expected_args = is_bfi ? 4u : 3u;
+                if (operation.results.empty() || operation.operands.size() != expected_args) {
+                    fail(&operation, "malformed bit-op builtin");
+                    return std::nullopt;
+                }
+                const MslType result_type = lower_result_type(operation);
+                std::vector<MslExpr> arguments;
+                arguments.reserve(expected_args);
+                for (std::size_t i = 0; i < expected_args; ++i) {
+                    const MslType arg_type = (is_bfi && i < 2) ? result_type : MslType::uint(32);
+                    arguments.push_back(MslExpression::cast(arg_type, expression_for(operation.operands[i])));
+                }
+                const std::string helper_name =
+                    "cm" + callee->second.substr(std::string("__cumetal").size());
+                return declare_result(
+                    operation,
+                    MslExpression::call(helper_name, std::move(arguments), result_type));
             }
             if (callee->second == "__cumetal_signed_abs") {
                 if (operation.results.empty() || operation.operands.size() != 1) {
@@ -9967,6 +10560,7 @@ LowerToMslResult lower_to_msl(const ir::Module& metal_module) {
     bool needs_warp_aggregated_device = false;
     bool needs_warp_aggregated_threadgroup = false;
     std::set<ir::OpCode> uncontracted_f32_ops;
+    std::set<std::string> bit_op_helpers;
     std::unordered_set<std::string> warp_aggregated_minmax_helpers;
     std::unordered_set<std::string> wide_atomic_helpers;
     std::vector<MslFunction> wide_atomic_helper_functions;
@@ -9974,6 +10568,18 @@ LowerToMslResult lower_to_msl(const ir::Module& metal_module) {
         for (const ir::BasicBlock& block : function.blocks) {
             for (const ir::Operation& operation : block.operations) {
                 needs_fp64_support |= operation.attributes.contains("fp64_mode");
+                if (operation.opcode == ir::OpCode::kCall && operation.attributes.contains("callee")) {
+                    const std::string& callee_name = operation.attributes.at("callee");
+                    if (callee_name == "__cumetal_prmt_b32" ||
+                        callee_name == "__cumetal_bfi_b32" ||
+                        callee_name == "__cumetal_bfi_b64" ||
+                        callee_name == "__cumetal_shf_l_wrap_b32" ||
+                        callee_name == "__cumetal_shf_r_wrap_b32" ||
+                        callee_name == "__cumetal_shf_l_clamp_b32" ||
+                        callee_name == "__cumetal_shf_r_clamp_b32") {
+                        bit_op_helpers.insert(callee_name);
+                    }
+                }
                 if (is_uncontracted_f32_op(operation)) uncontracted_f32_ops.insert(operation.opcode);
                 const bool f64_add = is_lock_backed_f64_add(operation);
                 needs_fp64_support |= f64_add;
@@ -10108,6 +10714,8 @@ LowerToMslResult lower_to_msl(const ir::Module& metal_module) {
     }
     for (const ir::OpCode opcode : uncontracted_f32_ops)
         result.ast.functions.push_back(make_uncontracted_f32_helper(opcode));
+    for (const std::string& helper : bit_op_helpers)
+        result.ast.functions.push_back(make_bit_op_helper(helper));
     if (needs_device_clock) result.ast.functions.push_back(make_device_clock_helper());
     if (needs_grid_barrier) result.ast.functions.push_back(make_grid_sync_helper());
     const bool needs_device_heap = std::any_of(

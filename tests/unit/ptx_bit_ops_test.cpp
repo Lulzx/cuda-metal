@@ -61,28 +61,21 @@ bool permutation_shape(const std::string& selector, bool compact,
             }
         }
     }
-    ok &= expect(compact ? (operations > 0 && operations <= 21) : operations == 66,
+    const std::size_t conversions =
+        (a == "%a" ? 0u : 1u) + (b == "%b" ? 0u : 1u);
+    ok &= expect(operations > 0 && operations <= 1 + conversions,
                  "prmt " + selector + " operation count: " + std::to_string(operations));
     if (compact && !sign_replicating) {
         // No nibble asks for sign replication, so the instruction is a byte
-        // shuffle: one call, lowered to a Metal swizzle rather than the
-        // fifteen-value arithmetic expansion.
-        // One call, plus a conversion for any operand that is not already a
-        // 32-bit value (a wider PTX register container, for instance).
-        const std::size_t conversions =
-            (a == "%a" ? 0u : 1u) + (b == "%b" ? 0u : 1u);
-        ok &= expect(operations <= 1 + conversions,
-                     "sign-free immediate prmt " + selector + " is one operation plus " +
-                         std::to_string(conversions) + " conversion(s), got " +
-                         std::to_string(operations));
+        // shuffle: one call, lowered to a Metal swizzle.
         ok &= expect(compiled.source.find("as_type<uchar4>") != std::string::npos,
                      "sign-free immediate prmt " + selector + " emits a byte swizzle");
-    }
-    if (compact && sign_replicating) {
-        ok &= expect(operations > 1 &&
+    } else {
+        // Sign-replicating and dynamic selectors lower to one call to the
+        // per-module static inline helper `cm_prmt_b32` (#115/#124/#133).
+        ok &= expect(compiled.source.find("cm_prmt_b32") != std::string::npos &&
                          compiled.source.find("as_type<uchar4>") == std::string::npos,
-                     "sign-replicating prmt " + selector +
-                         " keeps the arithmetic expansion");
+                     "prmt " + selector + " lowers to cm_prmt_b32 helper");
     }
     return ok;
 }
@@ -221,6 +214,11 @@ int main() {
         {"bfi.b32 %r3, %r1, %r2, 8, 16;", "bfi.b32", 4},
         {"bfi.b64 %rd2, %rd2, %rd2, 40, 30;", "bfi.b64", 4},
         {"bfi.b32 %r3, %r1, %r2, 40, 3;", "bfi.b32", 1},
+        // Dynamic counts and fields outline to a single per-module helper call.
+        {"shf.l.wrap.b32 %r3, %r1, %r2, %r1;", "shf.l.wrap.b32", 1},
+        {"shf.r.clamp.b32 %r3, %r1, %r2, %r1;", "shf.r.clamp.b32", 1},
+        {"bfi.b32 %r3, %r1, %r2, %r1, %r2;", "bfi.b32", 1},
+        {"bfi.b64 %rd2, %rd2, %rd2, %r1, %r2;", "bfi.b64", 1},
     };
     for (const auto& shape : shapes) {
         const auto compiled = metal::compile_ptx_to_msl(shape_module(shape.instruction));

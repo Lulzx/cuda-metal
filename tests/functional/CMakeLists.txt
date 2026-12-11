@@ -2679,6 +2679,22 @@ add_test(
 set_tests_properties(functional_runtime_null_stream_sync PROPERTIES SKIP_RETURN_CODE 77)
 
 add_test(
+    NAME functional_runtime_null_stream_sync_device_addresses
+    COMMAND bash
+            ${CMAKE_CURRENT_SOURCE_DIR}/run_runtime_axpy.sh
+            $<TARGET_FILE:cumetal_runtime_null_stream_sync_test>
+            ${CMAKE_CURRENT_SOURCE_DIR}/reference/stream_order.metal
+            ${CMAKE_CURRENT_BINARY_DIR}/stream_order.metallib
+)
+
+set_tests_properties(
+    functional_runtime_null_stream_sync_device_addresses
+    PROPERTIES
+        SKIP_RETURN_CODE 77
+        ENVIRONMENT "CUMETAL_USE_METAL_DEVICE_ADDRESSES=1"
+)
+
+add_test(
     NAME functional_runtime_stream_per_thread
     COMMAND bash
             ${CMAKE_CURRENT_SOURCE_DIR}/run_runtime_vector_add.sh

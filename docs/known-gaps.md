@@ -82,12 +82,13 @@ holds the exact boundary.
 - Stream priorities are always zero; device clocks are not cycle counts.
 - A pointer passed as a plain 64-bit integer kernel argument, or written by
   the host straight into managed or mapped memory, is honoured as a device
-  address only under `CUMETAL_USE_METAL_DEVICE_ADDRESSES=1`, which costs
-  cross-stream concurrency; by default the GPU reads through the host address
-  and gets garbage. Pointers kernels store and pointers copied in with
-  `cudaMemcpy*` work in either mode. Parameter inference recognises a handle
-  spilled into a stack struct that a helper dereferences (COLMAP's texture
-  objects); other shapes are not detected.
+  address only under `CUMETAL_USE_METAL_DEVICE_ADDRESSES=1`; by default the GPU
+  reads through the host address and gets garbage. On macOS 15+, that mode uses
+  queue residency sets and preserves cross-stream concurrency (older macOS falls
+  back to per-dispatch `useResources`, which serializes streams). Pointers
+  kernels store and pointers copied in with `cudaMemcpy*` work in either mode.
+  Parameter inference recognises a handle spilled into a stack struct that a
+  helper dereferences (COLMAP's texture objects); other shapes are not detected.
 - `nvcc --default-stream per-thread` is accepted and defines
   `CUDA_API_PER_THREAD_DEFAULT_STREAM`, but stream 0 still means the legacy
   default stream: more synchronization than CUDA, never less.

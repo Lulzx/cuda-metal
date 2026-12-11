@@ -545,18 +545,42 @@ public:
     // combination is not reachable.
     id<MTLComputeCommandEncoder> batch_compute_encoder() {
         if (open_kind_ != EncoderKind::kCompute) {
+            const bool had_encoder = open_encoder_ != nil;
+            if (had_encoder) {
+                if (encoder_fence_ == nil) {
+                    encoder_fence_ = [[open_buffer_ device] newFence];
+                }
+                if (encoder_fence_ != nil && open_kind_ == EncoderKind::kBlit) {
+                    [static_cast<id<MTLBlitCommandEncoder>>(open_encoder_) updateFence:encoder_fence_];
+                }
+            }
             end_open_encoder();
             open_encoder_ = [open_buffer_ computeCommandEncoder];
             open_kind_ = open_encoder_ != nil ? EncoderKind::kCompute : EncoderKind::kNone;
+            if (had_encoder && encoder_fence_ != nil && open_encoder_ != nil) {
+                [static_cast<id<MTLComputeCommandEncoder>>(open_encoder_) waitForFence:encoder_fence_];
+            }
         }
         return static_cast<id<MTLComputeCommandEncoder>>(open_encoder_);
     }
 
     id<MTLBlitCommandEncoder> batch_blit_encoder() {
         if (open_kind_ != EncoderKind::kBlit) {
+            const bool had_encoder = open_encoder_ != nil;
+            if (had_encoder) {
+                if (encoder_fence_ == nil) {
+                    encoder_fence_ = [[open_buffer_ device] newFence];
+                }
+                if (encoder_fence_ != nil && open_kind_ == EncoderKind::kCompute) {
+                    [static_cast<id<MTLComputeCommandEncoder>>(open_encoder_) updateFence:encoder_fence_];
+                }
+            }
             end_open_encoder();
             open_encoder_ = [open_buffer_ blitCommandEncoder];
             open_kind_ = open_encoder_ != nil ? EncoderKind::kBlit : EncoderKind::kNone;
+            if (had_encoder && encoder_fence_ != nil && open_encoder_ != nil) {
+                [static_cast<id<MTLBlitCommandEncoder>>(open_encoder_) waitForFence:encoder_fence_];
+            }
         }
         return static_cast<id<MTLBlitCommandEncoder>>(open_encoder_);
     }
@@ -766,6 +790,7 @@ private:
 
     id<MTLCommandBuffer> open_buffer_ = nil;
     id<MTLCommandEncoder> open_encoder_ = nil;
+    id<MTLFence> encoder_fence_ = nil;
     EncoderKind open_kind_ = EncoderKind::kNone;
     std::vector<ResourceFenceReservation> open_batch_reservations_;
     std::vector<ResourceFenceReservation> open_batch_waits_;
@@ -801,7 +826,17 @@ struct BackendState {
     std::unordered_map<std::string, id<MTLLibrary>> library_cache;
     std::unordered_map<std::string, std::string> library_lowering_source;
     std::unordered_map<std::string, std::string> library_math_mode;
-    std::unordered_map<std::string, id<MTLComputePipelineState>> pipeline_cache;
+    struct CachedPipeline {
+        id<MTLComputePipelineState> pipeline = nil;
+        bool uses_lock_bank = false;
+        bool uses_trap_status = false;
+        bool uses_device_clock = false;
+        bool uses_grid_barrier = false;
+        bool uses_grid_y_offset = false;
+        std::size_t static_threadgroup_memory_length = 0;
+    };
+    std::unordered_map<std::string, CachedPipeline> pipeline_cache;
+    std::size_t max_threadgroup_memory_length = 0;
     // Readiness, published under its own short-lived lock. `mutex` is held
     // across Apple's compiler for the duration of a pipeline build, so a
     // readiness query taking it would wait on the compilation it is meant to
@@ -817,11 +852,6 @@ struct BackendState {
     // build and GPU. Turns cold-process PSO creation into an archive load.
     std::unordered_map<std::string, id<MTLBinaryArchive>> binary_archives;
     std::unordered_map<std::string, std::string> binary_archive_paths;
-    std::unordered_map<std::string, bool> pipeline_uses_lock_bank;
-    std::unordered_map<std::string, bool> pipeline_uses_trap_status;
-    std::unordered_map<std::string, bool> pipeline_uses_device_clock;
-    std::unordered_map<std::string, bool> pipeline_uses_grid_barrier;
-    std::unordered_map<std::string, bool> pipeline_uses_grid_y_offset;
     // Shared-memory spill variant per "metallib::kernel" (see
     // compiler/metal/src/shared_spill.h); nullopt when the library has none.
     struct SharedSpillVariant {
@@ -1094,6 +1124,8 @@ bool ensure_initialized(std::string* error_message) {
             return false;
         }
 
+        backend.max_threadgroup_memory_length =
+            static_cast<std::size_t>([backend.device maxThreadgroupMemoryLength]);
         backend.queue = [backend.device newCommandQueue];
         if (backend.queue == nil) {
             if (error_message != nullptr) {
@@ -1467,19 +1499,19 @@ id<MTLBinaryArchive> load_binary_archive_locked(BackendState& backend,
     return nil;
 }
 
-id<MTLComputePipelineState> load_pipeline_locked(BackendState& backend,
-                                                 const std::string& metallib_path,
-                                                 const std::string& kernel_name,
-                                                 std::string* error_message) {
-    const std::string cache_key = metallib_path + "::" + kernel_name;
+const BackendState::CachedPipeline* load_cached_pipeline_locked(BackendState& backend,
+                                                                const std::string& metallib_path,
+                                                                const std::string& kernel_name,
+                                                                const std::string& cache_key,
+                                                                std::string* error_message) {
     const auto found = backend.pipeline_cache.find(cache_key);
     if (found != backend.pipeline_cache.end()) {
-        return found->second;
+        return &found->second;
     }
 
     id<MTLLibrary> library = load_library_locked(backend, metallib_path, error_message);
     if (library == nil) {
-        return nil;
+        return nullptr;
     }
 
     @autoreleasepool {
@@ -1594,18 +1626,33 @@ id<MTLComputePipelineState> load_pipeline_locked(BackendState& backend,
                 uses_grid_y_offset = true;
             }
         }
-        backend.pipeline_uses_trap_status[cache_key] = uses_trap_status;
-        backend.pipeline_uses_lock_bank[cache_key] = uses_lock_bank;
-        backend.pipeline_uses_device_clock[cache_key] = uses_device_clock;
-        backend.pipeline_uses_grid_barrier[cache_key] = uses_grid_barrier;
-        backend.pipeline_uses_grid_y_offset[cache_key] = uses_grid_y_offset;
-        backend.pipeline_cache.emplace(cache_key, pipeline);
+        BackendState::CachedPipeline entry{
+            .pipeline = pipeline,
+            .uses_lock_bank = uses_lock_bank,
+            .uses_trap_status = uses_trap_status,
+            .uses_device_clock = uses_device_clock,
+            .uses_grid_barrier = uses_grid_barrier,
+            .uses_grid_y_offset = uses_grid_y_offset,
+            .static_threadgroup_memory_length =
+                static_cast<std::size_t>([pipeline staticThreadgroupMemoryLength]),
+        };
+        auto [it, inserted] = backend.pipeline_cache.emplace(cache_key, entry);
         {
             std::lock_guard<std::mutex> ready_lock(backend.ready_mutex);
             backend.ready_pipelines.insert(cache_key);
         }
-        return pipeline;
+        return &it->second;
     }
+}
+
+id<MTLComputePipelineState> load_pipeline_locked(BackendState& backend,
+                                                 const std::string& metallib_path,
+                                                 const std::string& kernel_name,
+                                                 std::string* error_message) {
+    const std::string cache_key = metallib_path + "::" + kernel_name;
+    const BackendState::CachedPipeline* entry =
+        load_cached_pipeline_locked(backend, metallib_path, kernel_name, cache_key, error_message);
+    return entry != nullptr ? entry->pipeline : nil;
 }
 
 // Metal has no 64-bit atomic, so a kernel that performs one serializes it
@@ -1846,6 +1893,17 @@ void unregister_live_buffer(id<MTLBuffer> buffer) {
 
 void mark_allocations_resident(id<MTLComputeCommandEncoder> encoder, BackendState& backend) {
     if (!metal_device_addresses_enabled()) {
+        return;
+    }
+    if (backend.residency_set != nil) {
+        // Every live allocation (heap arenas, standalone buffers, registered
+        // host memory) is already in backend.residency_set, attached to every
+        // command queue. Residency declares no usage, so kernels can follow
+        // raw Metal device addresses without per-dispatch useResources and
+        // without losing cross-stream concurrency (#224). Intra-stream
+        // ordering for pointer-reached writes is preserved by the serial
+        // compute encoder plus an intra-encoder buffer barrier between batched
+        // dispatches and an intra-stream MTLFence across mixed encoders.
         return;
     }
     cumetal::warn_once(
@@ -3623,9 +3681,9 @@ static cudaError_t select_launch_pipeline_locked(BackendState& backend,
                                                  const std::string& metallib_path,
                                                  const std::string& kernel_name,
                                                  std::size_t dynamic_bytes,
-                                                 id<MTLComputePipelineState>* out_pipeline,
-                                                 std::string* out_function_name,
+                                                 const BackendState::CachedPipeline** out_entry,
                                                  std::optional<std::size_t>* spill_static_bytes,
+                                                 bool* out_cache_hit,
                                                  std::string* error_message);
 
 cudaError_t validate_threadgroup_memory(const std::string& metallib_path,
@@ -3653,20 +3711,19 @@ cudaError_t validate_threadgroup_memory(const std::string& metallib_path,
     }
     BackendState& backend = state();
     std::lock_guard<std::mutex> lock(backend.mutex);
-    id<MTLComputePipelineState> pipeline = nil;
-    std::string function_name;
+    const BackendState::CachedPipeline* entry = nullptr;
     std::optional<std::size_t> spill_static;
     const cudaError_t status = select_launch_pipeline_locked(
-        backend, metallib_path, kernel_name, dynamic_bytes, &pipeline, &function_name,
-        &spill_static, error_message);
-    if (pipeline == nil) {
+        backend, metallib_path, kernel_name, dynamic_bytes, &entry, &spill_static, nullptr,
+        error_message);
+    if (entry == nullptr) {
         return status == cudaSuccess ? cudaErrorInvalidValue : status;
     }
     *exceeds_limit = status != cudaSuccess;
     if (static_bytes != nullptr) {
         *static_bytes = spill_static.has_value()
                             ? *spill_static
-                            : static_cast<std::size_t>(pipeline.staticThreadgroupMemoryLength);
+                            : entry->static_threadgroup_memory_length;
     }
     return cudaSuccess;
 }
@@ -3677,31 +3734,62 @@ cudaError_t validate_threadgroup_memory(const std::string& metallib_path,
 // unaffected by spilling. Otherwise its spill variant runs with __shared__
 // storage in a device buffer; *spill_static_bytes is then set to the
 // variant's static layout size. Without a variant the launch is refused.
+static bool strict_threadgroup_limit_enabled() {
+    static const bool enabled = env_truthy(std::getenv("CUMETAL_STRICT_THREADGROUP_LIMIT"));
+    return enabled;
+}
+
+static bool shared_spill_forced() {
+    static const bool enabled = env_truthy(std::getenv("CUMETAL_SHARED_SPILL")) ||
+                                env_truthy(std::getenv("MTL_DEBUG_LAYER")) ||
+                                strict_threadgroup_limit_enabled();
+    return enabled;
+}
+
 static cudaError_t select_launch_pipeline_locked(BackendState& backend,
                                                  const std::string& metallib_path,
                                                  const std::string& kernel_name,
                                                  std::size_t dynamic_bytes,
-                                                 id<MTLComputePipelineState>* out_pipeline,
-                                                 std::string* out_function_name,
+                                                 const BackendState::CachedPipeline** out_entry,
                                                  std::optional<std::size_t>* spill_static_bytes,
+                                                 bool* out_cache_hit,
                                                  std::string* error_message) {
     *spill_static_bytes = std::nullopt;
-    *out_function_name = kernel_name;
-    const std::size_t limit =
-        static_cast<std::size_t>([backend.device maxThreadgroupMemoryLength]);
+    const std::size_t limit = backend.max_threadgroup_memory_length;
+    std::string cache_key;
+    cache_key.reserve(metallib_path.size() + 2 + kernel_name.size());
+    cache_key.append(metallib_path);
+    cache_key.append("::");
+    cache_key.append(kernel_name);
+
+    // Hot path: pipeline is already cached and fits within Metal's threadgroup
+    // memory limit — one hash lookup, no Obj-C calls, no spill-variant scan.
+    const auto fast_it = backend.pipeline_cache.find(cache_key);
+    if (out_cache_hit != nullptr) {
+        *out_cache_hit = (fast_it != backend.pipeline_cache.end());
+    }
+    if (fast_it != backend.pipeline_cache.end()) {
+        const BackendState::CachedPipeline& entry = fast_it->second;
+        if (dynamic_bytes <= limit &&
+            entry.static_threadgroup_memory_length <= limit - dynamic_bytes) {
+            *out_entry = &entry;
+            return cudaSuccess;
+        }
+    }
+
     // A known variant whose static layout alone exceeds the limit means the
     // kernel's own pipeline cannot be created; do not retry it every launch.
-    const auto known = backend.shared_spill_variants.find(metallib_path + "::" + kernel_name);
+    const auto known = backend.shared_spill_variants.find(cache_key);
     const bool spill_only = known != backend.shared_spill_variants.end() &&
                             known->second.has_value() && known->second->static_bytes > limit;
     cudaError_t status = cudaErrorInvalidValue;
-    id<MTLComputePipelineState> own = nil;
+    const BackendState::CachedPipeline* own = nullptr;
     if (!spill_only) {
-        own = load_pipeline_locked(backend, metallib_path, kernel_name, error_message);
-        if (own != nil) {
-            status = check_threadgroup_memory_locked(backend, own, dynamic_bytes, error_message);
+        own = load_cached_pipeline_locked(backend, metallib_path, kernel_name, cache_key, error_message);
+        if (own != nullptr) {
+            status = check_threadgroup_memory_locked(backend, own->pipeline, dynamic_bytes, error_message);
             if (status == cudaSuccess) {
-                *out_pipeline = own;
+                *out_entry = own;
                 return cudaSuccess;
             }
         }
@@ -3712,21 +3800,17 @@ static cudaError_t select_launch_pipeline_locked(BackendState& backend,
     // with Metal's oversized threadgroup memory. It is used when the kernel
     // has no pipeline of its own (static shared memory past the limit), under
     // MTL_DEBUG_LAYER (which rejects the oversized length), or on request.
-    const bool spill_preferred = own == nil ||
-                                 env_truthy(std::getenv("CUMETAL_SHARED_SPILL")) ||
-                                 env_truthy(std::getenv("MTL_DEBUG_LAYER")) ||
-                                 env_truthy(std::getenv("CUMETAL_STRICT_THREADGROUP_LIMIT"));
+    const bool spill_preferred = own == nullptr || shared_spill_forced();
     if (!spill.has_value() || !spill_preferred) {
-        *out_pipeline = own;
+        *out_entry = own;
         // No spill variant (legacy PTX lowering, hand-written Metal): keep the
         // pre-0.9 behaviour and hand the size to Metal. The request is still
         // within CUDA's limits (checked by the runtime), and Apple GPUs run
         // such launches in practice, but Metal does not promise it; warn once
         // per kernel so the dependence is visible (docs/known-gaps/runtime.md).
-        if (own != nil && status == cudaErrorInvalidValue &&
-            !env_truthy(std::getenv("CUMETAL_STRICT_THREADGROUP_LIMIT"))) {
+        if (own != nullptr && status == cudaErrorInvalidValue && !strict_threadgroup_limit_enabled()) {
             static std::unordered_set<std::string> warned;
-            if (warned.insert(metallib_path + "::" + kernel_name).second) {
+            if (warned.insert(cache_key).second) {
                 std::fprintf(stderr,
                              "cumetal: warning: kernel '%s': passing %zu bytes of dynamic shared "
                              "memory to Metal above its %zu-byte threadgroup limit%s\n",
@@ -3739,28 +3823,31 @@ static cudaError_t select_launch_pipeline_locked(BackendState& backend,
         return status;
     }
     std::string spill_error;
-    id<MTLComputePipelineState> pipeline =
-        load_pipeline_locked(backend, metallib_path, spill->function_name, &spill_error);
-    if (pipeline == nil) {
+    std::string spill_key;
+    spill_key.reserve(metallib_path.size() + 2 + spill->function_name.size());
+    spill_key.append(metallib_path);
+    spill_key.append("::");
+    spill_key.append(spill->function_name);
+    const BackendState::CachedPipeline* spill_entry =
+        load_cached_pipeline_locked(backend, metallib_path, spill->function_name, spill_key, &spill_error);
+    if (spill_entry == nullptr) {
         // A spill variant that does not build must not make the launch worse
         // than having no variant: use the kernel's own pipeline as above.
-        if (own != nil && !env_truthy(std::getenv("CUMETAL_STRICT_THREADGROUP_LIMIT"))) {
+        if (own != nullptr && !strict_threadgroup_limit_enabled()) {
             static std::unordered_set<std::string> warned;
-            if (warned.insert(metallib_path + "::" + kernel_name).second) {
+            if (warned.insert(cache_key).second) {
                 std::fprintf(stderr,
                              "cumetal: warning: shared-memory spill variant of '%s' failed to "
                              "build (%s); passing %zu bytes of dynamic shared memory to Metal\n",
                              kernel_name.c_str(), spill_error.c_str(), dynamic_bytes);
             }
-            *out_pipeline = own;
-            *out_function_name = kernel_name;
+            *out_entry = own;
             return cudaSuccess;
         }
         if (error_message != nullptr) *error_message = spill_error;
         return cudaErrorInvalidValue;
     }
-    *out_pipeline = pipeline;
-    *out_function_name = spill->function_name;
+    *out_entry = spill_entry;
     *spill_static_bytes = spill->static_bytes;
     return cudaSuccess;
 }
@@ -3811,9 +3898,10 @@ cudaError_t launch_kernel(const std::string& metallib_path,
     BackendState& backend = state();
     id<MTLComputePipelineState> pipeline = nil;
     id<MTLCommandQueue> queue = nil;
-    std::string lowering_source = "unknown";
-    std::string math_mode = "precompiled";
+    std::string lowering_source;
+    std::string math_mode;
     bool compile_cache_hit = false;
+    const bool trace_gpu = trace_gpu_enabled();
     std::shared_ptr<Buffer> trap_status;
     bool needs_trap_status = false;
     bool needs_lock_bank = false;
@@ -3826,33 +3914,33 @@ cudaError_t launch_kernel(const std::string& metallib_path,
     std::optional<std::size_t> spill_static_bytes;
     {
         std::lock_guard<std::mutex> lock(backend.mutex);
-        compile_cache_hit =
-            backend.pipeline_cache.find(metallib_path + "::" + kernel_name) !=
-            backend.pipeline_cache.end();
-        std::string function_name;
+        const BackendState::CachedPipeline* cached = nullptr;
         const cudaError_t shared_status = select_launch_pipeline_locked(
-            backend, metallib_path, kernel_name, config.shared_memory_bytes, &pipeline,
-            &function_name, &spill_static_bytes, error_message);
-        if (shared_status != cudaSuccess) {
-            return shared_status;
+            backend, metallib_path, kernel_name, config.shared_memory_bytes, &cached,
+            &spill_static_bytes, &compile_cache_hit, error_message);
+        if (shared_status != cudaSuccess || cached == nullptr) {
+            return shared_status != cudaSuccess ? shared_status : cudaErrorInvalidValue;
         }
-        const std::string pipeline_cache_key = metallib_path + "::" + function_name;
-        needs_trap_status = backend.pipeline_uses_trap_status[pipeline_cache_key];
-        needs_lock_bank = backend.pipeline_uses_lock_bank[pipeline_cache_key];
-        needs_device_clock = backend.pipeline_uses_device_clock[pipeline_cache_key];
-        needs_grid_barrier = backend.pipeline_uses_grid_barrier[pipeline_cache_key];
-        needs_grid_y_offset = backend.pipeline_uses_grid_y_offset[pipeline_cache_key];
-        const auto source_it = backend.library_lowering_source.find(metallib_path);
-        if (source_it != backend.library_lowering_source.end()) {
-            lowering_source = source_it->second;
-        }
-        const auto math_mode_it =
-            backend.library_math_mode.find(metallib_path);
-        if (math_mode_it != backend.library_math_mode.end()) {
-            math_mode = math_mode_it->second;
-        }
-        if (!config.provenance.empty()) {
-            lowering_source = config.provenance;
+        pipeline = cached->pipeline;
+        needs_trap_status = cached->uses_trap_status;
+        needs_lock_bank = cached->uses_lock_bank;
+        needs_device_clock = cached->uses_device_clock;
+        needs_grid_barrier = cached->uses_grid_barrier;
+        needs_grid_y_offset = cached->uses_grid_y_offset;
+        if (trace_gpu) {
+            lowering_source = "unknown";
+            math_mode = "precompiled";
+            const auto source_it = backend.library_lowering_source.find(metallib_path);
+            if (source_it != backend.library_lowering_source.end()) {
+                lowering_source = source_it->second;
+            }
+            const auto math_mode_it = backend.library_math_mode.find(metallib_path);
+            if (math_mode_it != backend.library_math_mode.end()) {
+                math_mode = math_mode_it->second;
+            }
+            if (!config.provenance.empty()) {
+                lowering_source = config.provenance;
+            }
         }
 
         if (stream_impl == nullptr) {
@@ -4077,6 +4165,9 @@ cudaError_t launch_kernel(const std::string& metallib_path,
             [encoder setBuffer:buffer->handle()
                         offset:0
                        atIndex:cumetal::abi::kSharedSpillBindingIndex];
+        }
+        if (batched && metal_device_addresses_enabled() && backend.residency_set != nil) {
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
         mark_allocations_resident(encoder, backend);
 
@@ -4529,28 +4620,29 @@ cudaError_t launch_kernel_timed(const std::string& metallib_path,
     std::shared_ptr<Buffer> grid_barrier;
     {
         std::lock_guard<std::mutex> lock(backend.mutex);
-        pipeline = load_pipeline_locked(backend, metallib_path, kernel_name, error_message);
-        if (pipeline == nil) {
+        const std::string pipeline_cache_key = metallib_path + "::" + kernel_name;
+        const BackendState::CachedPipeline* cached =
+            load_cached_pipeline_locked(backend, metallib_path, kernel_name, pipeline_cache_key, error_message);
+        if (cached == nullptr) {
             return cudaErrorInvalidValue;
         }
+        pipeline = cached->pipeline;
         const cudaError_t shared_status =
             check_threadgroup_memory_locked(backend, pipeline, config.shared_memory_bytes, error_message);
         // This path has no spill variant; as in select_launch_pipeline_locked,
         // a size within CUDA's limits but above Metal's goes to Metal unless
         // CUMETAL_STRICT_THREADGROUP_LIMIT is set.
-        if (shared_status != cudaSuccess &&
-            env_truthy(std::getenv("CUMETAL_STRICT_THREADGROUP_LIMIT"))) {
+        if (shared_status != cudaSuccess && strict_threadgroup_limit_enabled()) {
             return shared_status;
         }
-        const std::string pipeline_cache_key = metallib_path + "::" + kernel_name;
-        if (backend.pipeline_uses_trap_status[pipeline_cache_key]) {
+        if (cached->uses_trap_status) {
             if (error_message) *error_message = "trap reporting unsupported on direct dispatch path";
             return cudaErrorNotSupported;
         }
-        needs_lock_bank = backend.pipeline_uses_lock_bank[pipeline_cache_key];
-        needs_device_clock = backend.pipeline_uses_device_clock[pipeline_cache_key];
-        needs_grid_barrier = backend.pipeline_uses_grid_barrier[pipeline_cache_key];
-        needs_grid_y_offset = backend.pipeline_uses_grid_y_offset[pipeline_cache_key];
+        needs_lock_bank = cached->uses_lock_bank;
+        needs_device_clock = cached->uses_device_clock;
+        needs_grid_barrier = cached->uses_grid_barrier;
+        needs_grid_y_offset = cached->uses_grid_y_offset;
         queue = backend.queue;
     }
     if (needs_lock_bank &&

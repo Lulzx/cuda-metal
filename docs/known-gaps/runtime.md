@@ -204,13 +204,12 @@ fire-and-forget graph semantics are not implemented.
     pointer passed as a plain 64-bit integer argument. These need
     `CUMETAL_USE_METAL_DEVICE_ADDRESSES=1`, under which public device pointers
     are GPU addresses.
-  - That mode also declares every live allocation read-write on every
-    dispatch, because a kernel's pointer-reached accesses are otherwise
-    invisible to Metal's hazard tracking. The declarations order every
-    dispatch after every other, which removes cross-stream concurrency.
-    Replacing them with residency alone would leave dispatches on one stream
-    unordered against each other's pointer-reached writes, so the mode keeps
-    them until stream ordering no longer depends on Metal's tracking.
+  - On macOS 15+, `CUMETAL_USE_METAL_DEVICE_ADDRESSES=1` uses the same
+    queue-attached residency set as the default mode, plus intra-stream encoder
+    fences and buffer barriers for pointer-reached writes, so it preserves
+    cross-stream concurrency. Only on older macOS (or if residency-set creation
+    fails) does it fall back to per-dispatch read-write `useResources`, which
+    serializes streams and emits a one-time warning.
 
 ## Textures, surfaces, and printf
 

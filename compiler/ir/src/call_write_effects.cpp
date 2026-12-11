@@ -387,7 +387,10 @@ bool is_read_only_scalar_builtin(const Operation& operation) {
         "exp10", "expm1", "log10", "log1p", "asin", "acos", "atan", "atan2", "sinh", "cosh",
         "tanh", "asinh", "acosh", "atanh", "cbrt", "erf", "erfc", "fmod", "fdim", "hypot",
         "remainder", "nextafter", "saturate",
-        "__cumetal_byte_permute", "__cumetal_ffs", "__cumetal_signed_abs", "__cumetal_rcbrt",
+        "__cumetal_byte_permute", "__cumetal_prmt_b32", "__cumetal_bfi_b32", "__cumetal_bfi_b64",
+        "__cumetal_shf_l_wrap_b32", "__cumetal_shf_r_wrap_b32",
+        "__cumetal_shf_l_clamp_b32", "__cumetal_shf_r_clamp_b32",
+        "__cumetal_ffs", "__cumetal_signed_abs", "__cumetal_rcbrt",
         "__cumetal_fdivide",
     };
     if (!known.contains(name)) return false;
