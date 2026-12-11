@@ -2190,6 +2190,20 @@ static inline cudaError_t cudaMallocAsync(T** dev_ptr, size_t size, cudaStream_t
     return ::cudaMallocAsync(reinterpret_cast<void**>(dev_ptr), size, stream);
 }
 
+// 4-argument pool overload matching CUDA's cuda_runtime.h forwarding to
+// cudaMallocFromPoolAsync (used by AMReX's PArena when __CUDACC_VER_MAJOR__ >= 11).
+template <typename T>
+static inline cudaError_t cudaMallocAsync(T** dev_ptr, size_t size, cudaMemPool_t mem_pool,
+                                          cudaStream_t stream) {
+    return ::cudaMallocFromPoolAsync(reinterpret_cast<void**>(dev_ptr), size, mem_pool, stream);
+}
+
+template <typename T>
+static inline cudaError_t cudaMallocFromPoolAsync(T** dev_ptr, size_t size, cudaMemPool_t mem_pool,
+                                                  cudaStream_t stream) {
+    return ::cudaMallocFromPoolAsync(reinterpret_cast<void**>(dev_ptr), size, mem_pool, stream);
+}
+
 static inline cudaError_t cudaEventRecord(cudaEvent_t event) {
     return ::cudaEventRecord(event, 0);
 }

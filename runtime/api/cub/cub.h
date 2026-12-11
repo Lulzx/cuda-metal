@@ -1,6 +1,10 @@
 #pragma once
 // CuMetal CUB shim: umbrella header.
 #include "util_type.h"
+#include "thread/thread_operators.h"
+#include "iterator/counting_input_iterator.h"
+#include "iterator/transform_input_iterator.h"
+#include "agent/single_pass_scan_operators.h"
 #include "block/block_reduce.h"
 #include "block/block_scan.h"
 #include "block/block_exchange.h"

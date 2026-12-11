@@ -103,6 +103,169 @@ public:
         block_aggregate = temp_.data()[BLOCK_THREADS - 1];
     }
 
+    // ── Multi-item (blocked arrangement) variants ──────────────────────────
+
+    template <int ITEMS_PER_THREAD>
+    __host__ __device__ void ExclusiveSum(T (&input)[ITEMS_PER_THREAD],
+                                          T (&output)[ITEMS_PER_THREAD]) {
+        T aggregate;
+        ExclusiveSum(input, output, aggregate);
+    }
+
+    template <int ITEMS_PER_THREAD>
+    __host__ __device__ void ExclusiveSum(T (&input)[ITEMS_PER_THREAD],
+                                          T (&output)[ITEMS_PER_THREAD],
+                                          T& block_aggregate) {
+        ExclusiveScan(input, output, T{}, SumOp(), block_aggregate);
+    }
+
+    template <int ITEMS_PER_THREAD, typename BlockPrefixCallbackOp>
+    __host__ __device__ void ExclusiveSum(T (&input)[ITEMS_PER_THREAD],
+                                          T (&output)[ITEMS_PER_THREAD],
+                                          BlockPrefixCallbackOp& block_prefix_callback_op) {
+        ExclusiveScan(input, output, SumOp(), block_prefix_callback_op);
+    }
+
+    template <int ITEMS_PER_THREAD>
+    __host__ __device__ void InclusiveSum(T (&input)[ITEMS_PER_THREAD],
+                                          T (&output)[ITEMS_PER_THREAD]) {
+        T aggregate;
+        InclusiveSum(input, output, aggregate);
+    }
+
+    template <int ITEMS_PER_THREAD>
+    __host__ __device__ void InclusiveSum(T (&input)[ITEMS_PER_THREAD],
+                                          T (&output)[ITEMS_PER_THREAD],
+                                          T& block_aggregate) {
+        InclusiveScan(input, output, SumOp(), block_aggregate);
+    }
+
+    template <int ITEMS_PER_THREAD, typename BlockPrefixCallbackOp>
+    __host__ __device__ void InclusiveSum(T (&input)[ITEMS_PER_THREAD],
+                                          T (&output)[ITEMS_PER_THREAD],
+                                          BlockPrefixCallbackOp& block_prefix_callback_op) {
+        InclusiveScan(input, output, SumOp(), block_prefix_callback_op);
+    }
+
+    template <int ITEMS_PER_THREAD, typename ScanOp>
+    __host__ __device__ void ExclusiveScan(T (&input)[ITEMS_PER_THREAD],
+                                           T (&output)[ITEMS_PER_THREAD],
+                                           T initial_value,
+                                           ScanOp op) {
+        T aggregate;
+        ExclusiveScan(input, output, initial_value, op, aggregate);
+    }
+
+    template <int ITEMS_PER_THREAD, typename ScanOp>
+    __host__ __device__ void ExclusiveScan(T (&input)[ITEMS_PER_THREAD],
+                                           T (&output)[ITEMS_PER_THREAD],
+                                           T initial_value,
+                                           ScanOp op,
+                                           T& block_aggregate) {
+        T thread_agg = input[0];
+        for (int i = 1; i < ITEMS_PER_THREAD; ++i) {
+            thread_agg = op(thread_agg, input[i]);
+        }
+        InclusiveScanImpl(thread_agg, op);
+        T* data = temp_.data();
+        T running = initial_value;
+        if (linear_tid_ > 0) {
+            const T prev = data[linear_tid_ - 1];
+            running = op(initial_value, prev);
+        }
+        block_aggregate = data[BLOCK_THREADS - 1];
+        for (int i = 0; i < ITEMS_PER_THREAD; ++i) {
+            const T val = input[i];
+            output[i] = running;
+            running = op(running, val);
+        }
+    }
+
+    template <int ITEMS_PER_THREAD, typename ScanOp, typename BlockPrefixCallbackOp>
+    __host__ __device__ void ExclusiveScan(T (&input)[ITEMS_PER_THREAD],
+                                           T (&output)[ITEMS_PER_THREAD],
+                                           ScanOp op,
+                                           BlockPrefixCallbackOp& block_prefix_callback_op) {
+        T thread_agg = input[0];
+        for (int i = 1; i < ITEMS_PER_THREAD; ++i) {
+            thread_agg = op(thread_agg, input[i]);
+        }
+        InclusiveScanImpl(thread_agg, op);
+        T* data = temp_.data();
+        T prev{};
+        if (linear_tid_ > 0) {
+            prev = data[linear_tid_ - 1];
+        }
+        const T block_aggregate = data[BLOCK_THREADS - 1];
+        const T block_prefix = InvokePrefixCallback(block_aggregate, block_prefix_callback_op);
+        T running = (linear_tid_ == 0) ? block_prefix : op(block_prefix, prev);
+        for (int i = 0; i < ITEMS_PER_THREAD; ++i) {
+            const T val = input[i];
+            output[i] = running;
+            running = op(running, val);
+        }
+    }
+
+    template <int ITEMS_PER_THREAD, typename ScanOp>
+    __host__ __device__ void InclusiveScan(T (&input)[ITEMS_PER_THREAD],
+                                           T (&output)[ITEMS_PER_THREAD],
+                                           ScanOp op) {
+        T aggregate;
+        InclusiveScan(input, output, op, aggregate);
+    }
+
+    template <int ITEMS_PER_THREAD, typename ScanOp>
+    __host__ __device__ void InclusiveScan(T (&input)[ITEMS_PER_THREAD],
+                                           T (&output)[ITEMS_PER_THREAD],
+                                           ScanOp op,
+                                           T& block_aggregate) {
+        T thread_agg = input[0];
+        for (int i = 1; i < ITEMS_PER_THREAD; ++i) {
+            thread_agg = op(thread_agg, input[i]);
+        }
+        InclusiveScanImpl(thread_agg, op);
+        T* data = temp_.data();
+        block_aggregate = data[BLOCK_THREADS - 1];
+        if (linear_tid_ == 0) {
+            T running = input[0];
+            output[0] = running;
+            for (int i = 1; i < ITEMS_PER_THREAD; ++i) {
+                running = op(running, input[i]);
+                output[i] = running;
+            }
+        } else {
+            T running = data[linear_tid_ - 1];
+            for (int i = 0; i < ITEMS_PER_THREAD; ++i) {
+                running = op(running, input[i]);
+                output[i] = running;
+            }
+        }
+    }
+
+    template <int ITEMS_PER_THREAD, typename ScanOp, typename BlockPrefixCallbackOp>
+    __host__ __device__ void InclusiveScan(T (&input)[ITEMS_PER_THREAD],
+                                           T (&output)[ITEMS_PER_THREAD],
+                                           ScanOp op,
+                                           BlockPrefixCallbackOp& block_prefix_callback_op) {
+        T thread_agg = input[0];
+        for (int i = 1; i < ITEMS_PER_THREAD; ++i) {
+            thread_agg = op(thread_agg, input[i]);
+        }
+        InclusiveScanImpl(thread_agg, op);
+        T* data = temp_.data();
+        T prev{};
+        if (linear_tid_ > 0) {
+            prev = data[linear_tid_ - 1];
+        }
+        const T block_aggregate = data[BLOCK_THREADS - 1];
+        const T block_prefix = InvokePrefixCallback(block_aggregate, block_prefix_callback_op);
+        T running = (linear_tid_ == 0) ? block_prefix : op(block_prefix, prev);
+        for (int i = 0; i < ITEMS_PER_THREAD; ++i) {
+            running = op(running, input[i]);
+            output[i] = running;
+        }
+    }
+
 private:
     // A functor rather than a lambda: this has to be callable from device code,
     // and an unannotated lambda in a __host__ __device__ member is not.
@@ -146,6 +309,28 @@ private:
             for (int i = 1; i < BLOCK_THREADS; i++)
                 data[i] = op(data[i - 1], data[i]);
         }
+#endif
+    }
+
+    // CUB's BlockPrefixCallbackOp contract: invoked by the first warp, and the
+    // value returned by lane 0 is broadcast to the whole block.
+    template <typename BlockPrefixCallbackOp>
+    __host__ __device__ T InvokePrefixCallback(T block_aggregate,
+                                               BlockPrefixCallbackOp& block_prefix_callback_op) {
+#ifdef __CUDA_ARCH__
+        __syncthreads();
+        if (linear_tid_ < 32) {
+            const T bp = block_prefix_callback_op(block_aggregate);
+            if (linear_tid_ == 0) {
+                temp_.data()[0] = bp;
+            }
+        }
+        __syncthreads();
+        const T block_prefix = temp_.data()[0];
+        __syncthreads();
+        return block_prefix;
+#else
+        return block_prefix_callback_op(block_aggregate);
 #endif
     }
 

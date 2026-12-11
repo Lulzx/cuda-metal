@@ -265,6 +265,65 @@ static void test_segmented_radix_sort() {
           "DeviceSegmentedRadixSort permutes values with their segment");
 }
 
+static void test_thread_operators_and_iterators() {
+    CHECK(cub::Sum()(3, 4) == 7, "cub::Sum");
+    CHECK(cub::Difference()(10, 4) == 6, "cub::Difference");
+    CHECK(cub::Min()(3, 7) == 3 && cub::Min()(7, 3) == 3, "cub::Min");
+    CHECK(cub::Max()(3, 7) == 7 && cub::Max()(7, 3) == 7, "cub::Max");
+    CHECK(cub::Equality()(5, 5) && !cub::Equality()(5, 6), "cub::Equality");
+    CHECK(cub::Inequality()(5, 6) && !cub::Inequality()(5, 5), "cub::Inequality");
+
+    cub::CountingInputIterator<int> count_itr(10);
+    auto twice = [](int x) { return x * 2; };
+    cub::TransformInputIterator<int, decltype(twice), cub::CountingInputIterator<int>>
+        xform_itr(count_itr, twice);
+    CHECK(count_itr[0] == 10 && count_itr[3] == 13, "CountingInputIterator indexing");
+    CHECK(xform_itr[0] == 20 && xform_itr[3] == 26, "TransformInputIterator indexing");
+
+    typename cub::BlockLoad<int, 2, 3, cub::BLOCK_LOAD_WARP_TRANSPOSE>::TempStorage temp;
+    cub::BlockLoad<int, 2, 3, cub::BLOCK_LOAD_WARP_TRANSPOSE> loader(temp, 0);
+    int loaded[3] = {0, 0, 0};
+    loader.Load(xform_itr, loaded, 2, -5);
+    CHECK(loaded[0] == 20 && loaded[1] == 22 && loaded[2] == -5,
+          "BlockLoad with TransformInputIterator + partial tile");
+}
+
+static void test_scan_tile_state_validation() {
+    using State = cub::ScanTileState<double>;
+    size_t bytes = 0;
+    CHECK(State::AllocationSize(-1, bytes) == cudaErrorInvalidValue,
+          "ScanTileState::AllocationSize rejects negative num_tiles");
+    CHECK(State::AllocationSize(8, bytes) == cudaSuccess && bytes > 0,
+          "ScanTileState::AllocationSize succeeds for 8 tiles");
+
+    State state;
+    CHECK(state.Init(8, nullptr, bytes) == cudaErrorInvalidValue,
+          "ScanTileState::Init rejects null buffer");
+    std::vector<char> buf(bytes);
+    CHECK(state.Init(8, buf.data(), bytes - 1) == cudaErrorInvalidValue,
+          "ScanTileState::Init rejects undersized buffer");
+    CHECK(state.Init(8, buf.data(), bytes) == cudaSuccess &&
+              state.d_status != nullptr && state.d_partial != nullptr &&
+              state.d_inclusive != nullptr,
+          "ScanTileState::Init succeeds with valid buffer");
+}
+
+static void test_malloc_async_pool_overload() {
+    cudaMemPool_t pool = nullptr;
+    CHECK(cudaDeviceGetDefaultMemPool(&pool, 0) == cudaSuccess && pool != nullptr,
+          "cudaDeviceGetDefaultMemPool succeeds");
+    int* d_ptr = nullptr;
+    CHECK(cudaMallocAsync(&d_ptr, 16 * sizeof(int), pool, nullptr) == cudaSuccess &&
+              d_ptr != nullptr,
+          "4-argument cudaMallocAsync(T**, size, pool, stream) succeeds");
+    CHECK(cudaFreeAsync(d_ptr, nullptr) == cudaSuccess, "cudaFreeAsync succeeds");
+
+    int** null_out = nullptr;
+    CHECK(cudaMallocAsync(null_out, 16 * sizeof(int), pool, nullptr) != cudaSuccess,
+          "4-argument cudaMallocAsync rejects null dev_ptr");
+    (void)cudaGetLastError();
+}
+
 int main() {
     test_block_load();
     test_block_load_partial();
@@ -280,6 +339,9 @@ int main() {
     test_double_buffer_radix_sort();
     test_radix_sort_is_stable();
     test_segmented_radix_sort();
+    test_thread_operators_and_iterators();
+    test_scan_tile_state_validation();
+    test_malloc_async_pool_overload();
 
     printf("\n%s (%d failures)\n", g_fail ? "SOME TESTS FAILED" : "ALL TESTS PASSED", g_fail);
     return g_fail ? 1 : 0;

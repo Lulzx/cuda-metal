@@ -63,8 +63,11 @@ public:
         for (stride >>= 1; stride > 0; stride >>= 1) {
             // The bound also keeps threads past valid_items from reading the
             // slots they never wrote.
-            if (linear_tid_ < stride && linear_tid_ + stride < valid_items)
-                data[linear_tid_] = op(data[linear_tid_], data[linear_tid_ + stride]);
+            if (linear_tid_ < stride && linear_tid_ + stride < valid_items) {
+                const T lhs = data[linear_tid_];
+                const T rhs = data[linear_tid_ + stride];
+                data[linear_tid_] = op(lhs, rhs);
+            }
             __syncthreads();
         }
         return data[0];

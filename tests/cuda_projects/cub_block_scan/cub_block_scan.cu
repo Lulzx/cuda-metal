@@ -8,7 +8,7 @@
 // with aggregates over multiple blocks and warps, a 3D block, a custom
 // associative operator, and temp-storage reuse across the documented caller
 // barrier.
-#include <cub/block/block_scan.cuh>
+#include <cub/cub.cuh>
 #include <cuda_runtime.h>
 
 #include <cstdio>
@@ -76,6 +76,73 @@ __global__ void block_3d_kernel(int* output) {
     output[linear] = prefix;
 }
 
+// AMReX_Scan.H decoupled look-back scan idiom: BlockLoad + TransformInputIterator
+// + CountingInputIterator + multi-item BlockScan + ScanTileState + TilePrefixCallbackOp
+// + BlockExchange::BlockedToStriped across multiple blocks.
+constexpr int kLookbackThreads = 64;
+constexpr int kItemsPerThread = 4;
+constexpr int kTileItems = kLookbackThreads * kItemsPerThread;
+
+struct OffsetPlusOne {
+    int base;
+    __device__ int operator()(int i) const { return (base + i) % 7 + 1; }
+};
+
+__global__ void init_tile_state_kernel(cub::ScanTileState<int> tile_state, int nblocks) {
+    tile_state.InitializeStatus(nblocks);
+}
+
+__global__ void decoupled_lookback_scan_kernel(cub::ScanTileState<int> tile_state,
+                                               int n,
+                                               int* out) {
+    using BlockLoad = cub::BlockLoad<int, kLookbackThreads, kItemsPerThread,
+                                     cub::BLOCK_LOAD_WARP_TRANSPOSE>;
+    using BlockScan = cub::BlockScan<int, kLookbackThreads, cub::BLOCK_SCAN_WARP_SCANS>;
+    using BlockExchange = cub::BlockExchange<int, kLookbackThreads, kItemsPerThread>;
+    using TilePrefixOp = cub::TilePrefixCallbackOp<int, cub::Sum, cub::ScanTileState<int>>;
+
+    __shared__ typename BlockLoad::TempStorage load_storage;
+    __shared__ typename BlockExchange::TempStorage exchange_storage;
+    __shared__ typename BlockScan::TempStorage scan_storage;
+    __shared__ typename TilePrefixOp::TempStorage prefix_storage;
+
+    const int bid = static_cast<int>(blockIdx.x);
+    const int ibegin = kTileItems * bid;
+    const int iend = (ibegin + kTileItems < n) ? (ibegin + kTileItems) : n;
+
+    OffsetPlusOne op{ibegin};
+    cub::TransformInputIterator<int, OffsetPlusOne, cub::CountingInputIterator<int>>
+        input_begin(cub::CountingInputIterator<int>(0), op);
+
+    int data[kItemsPerThread];
+    if (iend - ibegin == kTileItems) {
+        BlockLoad(load_storage).Load(input_begin, data);
+    } else {
+        BlockLoad(load_storage).Load(input_begin, data, iend - ibegin, 0);
+    }
+    __syncthreads();
+
+    if (bid == 0) {
+        int block_agg = 0;
+        BlockScan(scan_storage).ExclusiveSum(data, data, block_agg);
+        if (threadIdx.x == 0) {
+            tile_state.SetInclusive(0, block_agg);
+        }
+    } else {
+        TilePrefixOp prefix_op(tile_state, prefix_storage, cub::Sum{}, bid);
+        BlockScan(scan_storage).ExclusiveSum(data, data, prefix_op);
+    }
+    __syncthreads();
+
+    BlockExchange(exchange_storage).BlockedToStriped(data);
+    for (int i = 0; i < kItemsPerThread; ++i) {
+        const int offset = ibegin + i * kLookbackThreads + static_cast<int>(threadIdx.x);
+        if (offset < iend) {
+            out[offset] = data[i];
+        }
+    }
+}
+
 int main() {
     constexpr int kN = kBlocks * kThreads;
     int* input = nullptr;
@@ -85,15 +152,34 @@ int main() {
     int* second = nullptr;
     int* maxima = nullptr;
     int* block3d = nullptr;
+    constexpr int kLookbackN = kTileItems * 3 + 73;  // 3 full tiles + 1 partial tile
+    constexpr int kLookbackBlocks = (kLookbackN + kTileItems - 1) / kTileItems;
+    int* lookback_out = nullptr;
+    size_t tile_state_bytes = 0;
+    if (cub::ScanTileState<int>::AllocationSize(kLookbackBlocks, tile_state_bytes) != cudaSuccess) {
+        std::printf("FAIL: ScanTileState::AllocationSize\n");
+        return 1;
+    }
+    void* tile_state_buf = nullptr;
     if (cudaMallocManaged(&input, kN * sizeof(int)) != cudaSuccess ||
         cudaMallocManaged(&output, kN * sizeof(int)) != cudaSuccess ||
         cudaMallocManaged(&totals, kBlocks * sizeof(int)) != cudaSuccess ||
         cudaMallocManaged(&first, kN * sizeof(int)) != cudaSuccess ||
         cudaMallocManaged(&second, kN * sizeof(int)) != cudaSuccess ||
         cudaMallocManaged(&maxima, kN * sizeof(int)) != cudaSuccess ||
-        cudaMallocManaged(&block3d, 64 * sizeof(int)) != cudaSuccess) {
+        cudaMallocManaged(&block3d, 64 * sizeof(int)) != cudaSuccess ||
+        cudaMallocManaged(&lookback_out, kLookbackN * sizeof(int)) != cudaSuccess ||
+        cudaMallocManaged(&tile_state_buf, tile_state_bytes) != cudaSuccess) {
         std::printf("FAIL: cudaMallocManaged\n");
         return 1;
+    }
+    cub::ScanTileState<int> tile_state;
+    if (tile_state.Init(kLookbackBlocks, tile_state_buf, tile_state_bytes) != cudaSuccess) {
+        std::printf("FAIL: ScanTileState::Init\n");
+        return 1;
+    }
+    for (int i = 0; i < kLookbackN; ++i) {
+        lookback_out[i] = -1;
     }
     for (int i = 0; i < kN; ++i) {
         input[i] = (i % kThreads) + 1;
@@ -107,6 +193,9 @@ int main() {
     reuse_kernel<<<kBlocks, kThreads>>>(first, second);
     custom_op_kernel<<<kBlocks, kThreads>>>(input, maxima);
     block_3d_kernel<<<1, dim3(8, 4, 2)>>>(block3d);
+    init_tile_state_kernel<<<1, kLookbackThreads>>>(tile_state, kLookbackBlocks);
+    decoupled_lookback_scan_kernel<<<kLookbackBlocks, kLookbackThreads>>>(
+        tile_state, kLookbackN, lookback_out);
     if (const cudaError_t error = cudaDeviceSynchronize(); error != cudaSuccess) {
         std::printf("FAIL: cudaDeviceSynchronize: %s\n", cudaGetErrorString(error));
         return 1;
@@ -150,6 +239,17 @@ int main() {
                         i * (i + 1) / 2);
             ++failures;
         }
+    }
+    // Decoupled look-back exclusive sum across 4 blocks (3 full + 1 partial).
+    int running = 0;
+    for (int i = 0; i < kLookbackN; ++i) {
+        if (lookback_out[i] != running) {
+            std::printf("FAIL: decoupled look-back at %d: %d expected %d\n", i, lookback_out[i],
+                        running);
+            ++failures;
+            if (failures > 16) break;
+        }
+        running += (i % 7) + 1;
     }
 
     if (failures != 0) {
