@@ -51,6 +51,12 @@ struct LowerToMetalResult {
     std::vector<std::string> printf_formats;
     bool uses_device_heap = false;
     bool uses_device_launch_queue = false;
+    // How the emitted kernel binds each PTX parameter, in declaration order:
+    // true for a device buffer, false for by-value bytes. Launches must marshal
+    // arguments the same way; PTX syntax alone does not decide it, because
+    // Clang leaves a texture object handle as an unqualified .u64. Empty when
+    // the lowering could not report it.
+    std::vector<bool> argument_is_buffer;
     // A double libdevice call was evaluated in binary32 (see LowerToLlvmResult).
     bool fp64_libdevice_via_f32 = false;
     std::vector<std::string> warnings;

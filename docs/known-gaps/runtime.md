@@ -15,8 +15,9 @@
   nothing. `sharedMemPerBlock` reports Metal's 32 KB, the amount that stays in
   fast threadgroup memory.
 - A launch whose static plus dynamic shared memory fits Metal's limit uses
-  threadgroup memory exactly as before. Past it, the runtime runs the
-  kernel's shared-memory spill variant, which the typed backend emits for
+  threadgroup memory exactly as before. Past 64 KB, or past Metal's limit with
+  `CUMETAL_SHARED_SPILL=1`, the runtime runs the kernel's shared-memory spill
+  variant, which the typed backend emits for
   every kernel with dynamic shared memory or more than 32 KB of static shared
   memory: `__shared__` data then lives in a device buffer, one slice per
   block, sized for the whole grid and released as soon as the GPU finishes
@@ -32,13 +33,16 @@
   pointers meet address-space queries, integer conversions or mixed generic
   pointers -- keep the pre-0.9 behaviour past 32 KB: the size, still within
   CUDA's limits, is handed to Metal, and a one-time warning names the kernel.
-  Apple GPUs run these launches in practice (PhysX's PBD radix sort and the
-  cuda-samples tensor-core GEMMs depend on it), but Metal does not promise it
-  and `MTL_DEBUG_LAYER=1` rejects it. `CUMETAL_STRICT_THREADGROUP_LIMIT=1`
+  Apple GPUs run these launches in practice up to 64 KB of static plus dynamic
+  memory (PhysX's PBD radix sort and `cudaTensorCoreGemm` depend on it), but
+  Metal does not promise it and `MTL_DEBUG_LAYER=1` rejects it. Past 64 KB,
+  measured on an M4 Pro, every threadgroup access returns wrong data while the
+  command buffer still completes without an error. The runtime therefore always
+  spills above 64 KB, and refuses the launch with `cudaErrorInvalidValue` when
+  the kernel has no variant. `CUMETAL_STRICT_THREADGROUP_LIMIT=1`
   refuses them with `cudaErrorInvalidValue` instead.
-- The typed PTX importer does not lower `mma.h`'s 8x8 tile markers, so a
-  tensor-core kernel loaded as PTX uses the legacy lowering and the fallback
-  above, not the spill variant; the direct `.cu` path spills its tiles.
+- The legacy PTX backend refuses kernels that use both static and dynamic shared
+  memory, because it places both at offset zero of one buffer.
 - Launch configuration errors that CUDA itself defines -- a zero grid or block
   extent (`cudaErrorInvalidConfiguration`) and too much shared memory -- are
   reported by the launch and `cudaGetLastError` only, as in CUDA; a later

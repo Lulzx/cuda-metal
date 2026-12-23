@@ -2240,6 +2240,206 @@ bool test_special_registers_and_unresolved_operands() {
     return ok;
 }
 
+std::string differential_fuzz_module(const std::string& functions, const std::string& body) {
+    return R"ptx(.version 7.0
+.target sm_80
+.address_size 64
+)ptx" + functions + R"ptx(
+.visible .entry probe(.param .u64 .ptr .align 1 out_param, .param .u64 .ptr .align 1 in_param) {
+    .reg .pred %p<4>;
+    .reg .b16 %rs<8>;
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<8>;
+    .shared .align 16 .b8 tile[1024];
+    ld.param.u64 %rd1, [out_param];
+    ld.param.u64 %rd2, [in_param];
+    cvta.to.global.u64 %rd3, %rd1;
+    cvta.to.global.u64 %rd4, %rd2;
+    ld.global.u32 %r1, [%rd4];
+)ptx" + body + R"ptx(
+    st.global.b32 [%rd3], %r9;
+    ret;
+}
+)ptx";
+}
+
+// PTX shapes and constants found by tests/fuzz/cuda_diff_fuzz.py.
+bool test_differential_fuzz_regressions() {
+    using namespace cumetal;
+    bool ok = true;
+    const auto compile = [](const std::string& functions, const std::string& body) {
+        return metal::compile_ptx_to_msl(differential_fuzz_module(functions, body));
+    };
+    const auto contains = [](const auto& result, const char* text) {
+        return result.source.find(text) != std::string::npos;
+    };
+
+    // An unsuffixed -2147483648 is a signed 64-bit literal in MSL, so the
+    // comparison was always true and the remainder signed.
+    const auto high_bit = compile("", R"(
+    setp.gt.u32 %p1, %r1, -2147483648;
+    rem.u32 %r2, -2147483648, %r1;
+    selp.b32 %r9, %r2, 7, %p1;)");
+    ok &= expect(high_bit.ok && contains(high_bit, "> 2147483648u") &&
+                     !contains(high_bit, "-2147483648"),
+                 "0x80000000 is spelled as an unsigned literal: " + high_bit.error);
+
+    // Two literals are both signed ints in MSL.
+    const auto literals = compile("", R"(
+    shr.u32 %r2, -8, 1;
+    setp.lt.u32 %p1, -1, 1;
+    selp.b32 %r9, %r2, 7, %p1;)");
+    ok &= expect(literals.ok && contains(literals, "uint(-8)) >>") && contains(literals, "uint(-1) < 1"),
+                 "operations on two constants stay unsigned: " + literals.error);
+    const auto signed_literals = compile("", "\n    shr.s32 %r9, -8, 1;");
+    ok &= expect(signed_literals.ok && !contains(signed_literals, "uint(-8)"),
+                 "a signed shift of a constant stays signed: " + signed_literals.error);
+
+    // Reading one byte of a word in a local array is not reading the word.
+    const auto local_array = [&](const char* load) {
+        return compile("", std::string(R"(
+    .local .align 4 .b8 words[8];
+    mov.b64 %rd5, words;
+    cvta.to.local.u64 %rd5, %rd5;
+    st.local.b32 [%rd5], %r1;
+    st.local.b32 [%rd5+4], 7;
+    and.b32 %r2, %r1, 1;
+    mul.wide.u32 %rd6, %r2, 4;
+    add.u64 %rd6, %rd5, %rd6;
+    )") + load + " %r9, [%rd6];");
+    };
+    const auto whole = local_array("ld.local.b32");
+    ok &= expect(whole.ok && !contains(whole, "_storage"),
+                 "a word-only local array becomes scalars: " + whole.error);
+    for (const char* load : {"ld.local.u8", "ld.local.b16"}) {
+        const auto partial = local_array(load);
+        ok &= expect(partial.ok && contains(partial, "_storage"),
+                     std::string("a local array read in parts stays in memory: ") + load +
+                         partial.error);
+    }
+
+    // Apple's compiler miscompiles a folded dividend in [0xffffff80, 0xffffffff].
+    const auto folded = compile("", "\n    div.u32 %r9, -1, %r1;");
+    ok &= expect(folded.ok && contains(folded, "cm_div_u32(-1"),
+                 "a constant dividend near 2^32 takes the guarded division: " + folded.error);
+    const auto copied = compile("", "\n    mov.b32 %r2, -1;\n    rem.u32 %r9, %r2, %r1;");
+    ok &= expect(copied.ok && contains(copied, "cm_rem_u32("),
+                 "a dividend copied from a constant is guarded: " + copied.error);
+    const auto wide = compile("", R"(
+    cvt.u64.u32 %rd5, %r1;
+    div.s64 %rd6, 4294967295, %rd5;
+    cvt.u32.u64 %r9, %rd6;)");
+    ok &= expect(wide.ok && contains(wide, "cm_div_i64("),
+                 "a 64-bit division that can narrow is guarded: " + wide.error);
+    for (const char* body : {"\n    div.u32 %r9, %r1, 10;", "\n    div.u32 %r9, 1000, %r1;",
+                             "\n    add.u32 %r2, %r1, 1;\n    rem.u32 %r9, %r2, %r1;",
+                             "\n    div.s32 %r9, -1, %r1;"}) {
+        const auto plain = compile("", body);
+        ok &= expect(plain.ok && !contains(plain, "cm_div_") && !contains(plain, "cm_rem_"),
+                     std::string("an unaffected division stays direct:") + body + plain.error);
+    }
+
+    const auto field = compile("", "\n    bfe.s32 %r9, %r1, 4, 6;");
+    ok &= expect(field.ok, "bfe.s32 lowers: " + field.error);
+    const auto oversized = compile("", "\n    bfe.s32 %r9, %r1, 30, 6;");
+    ok &= expect(!oversized.ok, "bfe.s32 past the register is refused");
+
+    // Clang passes uint8_t in a .b32 slot and reads it back with ld.param.b8.
+    const std::string narrow = R"ptx(
+.func (.param .b32 func_retval0) narrow(.param .b32 narrow_param_0, .param .b32 narrow_param_1) {
+    .reg .pred %p<2>;
+    .reg .b16 %rs<4>;
+    .reg .b32 %r<4>;
+    ld.param.b8 %rs1, [narrow_param_0];
+    ld.param.b32 %r1, [narrow_param_1];
+    setp.eq.s32 %p1, %r1, 0;
+    @%p1 bra $L_done;
+    xor.b16 %rs1, %rs1, 5;
+$L_done:
+    cvt.u32.u16 %r2, %rs1;
+    st.param.b32 [func_retval0], %r2;
+    ret;
+}
+)ptx";
+    const std::string call_narrow = R"(
+    {
+    .param .b32 param0;
+    .param .b32 param1;
+    .param .b32 retval0;
+    st.param.b32 [param0], %r1;
+    ARG1
+    call.uni (retval0), narrow, (param0, param1);
+    ld.param.b32 %r9, [retval0];
+    })";
+    const auto with_argument = [&](const std::string& store) {
+        std::string body = call_narrow;
+        return body.replace(body.find("ARG1"), 4, store);
+    };
+    const auto truncated = compile(narrow, with_argument("st.param.b32 [param1], %r1;"));
+    ok &= expect(truncated.ok && contains(truncated, "uchar("),
+                 "a narrow parameter load truncates its slot: " + truncated.error);
+
+    // No st.param is emitted for an argument whose value is undefined.
+    const auto undefined = compile(narrow, with_argument(""));
+    ok &= expect(undefined.ok, "an undefined scalar argument lowers: " + undefined.error);
+
+    // `unreachable` is a labelled block holding only `exit`; an exit followed
+    // by more code was written by the user and really ends the thread.
+    const auto exiting = [](const std::string& after) {
+        return R"ptx(
+.func (.param .b32 func_retval0) leaves(.param .b32 leaves_param_0) {
+    .reg .pred %p<2>;
+    .reg .b32 %r<4>;
+    ld.param.b32 %r1, [leaves_param_0];
+    setp.gt.u32 %p1, %r1, 9;
+    @%p1 bra $L_dead;
+    st.param.b32 [func_retval0], %r1;
+    ret;
+$L_dead:
+    exit;
+)ptx" + after + "}\n";
+    };
+    const std::string call_leaves = R"(
+    {
+    .param .b32 param0;
+    .param .b32 retval0;
+    st.param.b32 [param0], %r1;
+    call.uni (retval0), leaves, (param0);
+    ld.param.b32 %r9, [retval0];
+    })";
+    const auto unreachable = compile(exiting(""), call_leaves);
+    ok &= expect(unreachable.ok, "an unreachable block needs no return value: " + unreachable.error);
+    const auto user_exit = compile(
+        exiting("    st.param.b32 [func_retval0], %r1;\n    ret;\n"), call_leaves);
+    ok &= expect(!user_exit.ok, "a thread exit inside a value-returning function is refused");
+
+    // Tensor-core tile markers take threadgroup tiles only.
+    const std::string declaration = R"ptx(
+.func __cumetal_wmma_f32_mma_8x8(.param .b64 d, .param .b64 a, .param .b64 b);
+)ptx";
+    const auto marker = [](const std::string& destination) {
+        return R"(
+    mov.u64 %rd5, tile;
+    )" + destination + R"(
+    {
+    .param .b64 param0;
+    .param .b64 param1;
+    .param .b64 param2;
+    st.param.b64 [param0], %rd6;
+    st.param.b64 [param1], %rd5;
+    st.param.b64 [param2], %rd5;
+    call.uni __cumetal_wmma_f32_mma_8x8, (param0, param1, param2);
+    }
+    mov.u32 %r9, 0;)";
+    };
+    const auto tiles = compile(declaration, marker("add.u64 %rd6, %rd5, 256;"));
+    ok &= expect(tiles.ok && contains(tiles, "simdgroup_"),
+                 "a tile multiply marker lowers to a simdgroup matrix: " + tiles.error);
+    const auto device_tile = compile(declaration, marker("mov.b64 %rd6, %rd3;"));
+    ok &= expect(!device_tile.ok, "a tile multiply on device memory is refused");
+    return ok;
+}
+
 }  // namespace
 
 // #232: binary64 sqrt/rsqrt and #231's min/max.f64 lower through the active
@@ -4395,6 +4595,89 @@ ret;
                  "PTX atomic memory operands retain literal byte displacements");
     if (!atomic32.ok) std::cerr << atomic32.error << "\n";
 
+    // The inner loop leaves either to the outer loop's header or to the outer
+    // loop's own exit. The first must continue the outer loop; it once broke
+    // out of it. The barrier keeps the kernel off the dispatcher.
+    const std::string two_exit_ptx = R"ptx(
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry two_exits(.param .u64 output) {
+    .reg .b32 %r<6>;
+    .reg .b64 %rd1;
+    .reg .pred %p<4>;
+    ld.param.u64 %rd1, [output];
+    mov.b32 %r2, 0;
+    mov.b32 %r4, 0;
+$BLOCK:
+    mov.b32 %r1, 0;
+$OUTER:
+    add.u32 %r2, %r2, 100;
+$INNER:
+    bar.sync 0;
+    add.u32 %r1, %r1, 1;
+    and.b32 %r3, %r1, 3;
+    setp.eq.u32 %p1, %r3, 0;
+    @%p1 bra $ROUND;
+    setp.gt.u32 %p2, %r1, 4;
+    @%p2 bra $OUTER;
+    bra $INNER;
+$ROUND:
+    setp.gt.u32 %p3, %r1, 7;
+    @%p3 bra $DONE;
+    add.u32 %r2, %r2, 1;
+    bra $INNER;
+$DONE:
+    bar.sync 0;
+    add.u32 %r4, %r4, 1;
+    setp.lt.u32 %p1, %r4, 3;
+    @%p1 bra $BLOCK;
+    st.global.u32 [%rd1], %r2;
+    ret;
+}
+)ptx";
+    const auto two_exits = metal::compile_ptx_to_msl(two_exit_ptx);
+    ok &= expect(two_exits.ok, "a loop with two exits around a barrier lowers: " + two_exits.error);
+    std::size_t continued_exits = 0;
+    for (std::size_t at = 0;
+         (at = two_exits.source.find("if (cm_loop_exit_", at)) != std::string::npos; ++at) {
+        const std::string path =
+            two_exits.source.substr(at, two_exits.source.find('}', at) - at);
+        continued_exits += path.find("continue;") != std::string::npos &&
+                           path.find("break;") == std::string::npos;
+    }
+    ok &= expect(continued_exits == 1,
+                 "an inner loop's exit to the enclosing header continues that loop");
+
+    // A plain store ordered by __threadfence() is read by other blocks.
+    const std::string published_ptx = R"ptx(
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry publish(.param .u64 output) {
+    .reg .b32 %r<3>;
+    .reg .b64 %rd1;
+    ld.param.u64 %rd1, [output];
+    ld.global.u32 %r1, [%rd1+8];
+    st.global.u32 [%rd1+4], %r1;
+    membar.gl;
+    atom.global.exch.b32 %r2, [%rd1], 1;
+    ret;
+}
+)ptx";
+    const auto published = metal::compile_ptx_to_msl(published_ptx);
+    ok &= expect(published.ok &&
+                     published.source.find("*reinterpret_cast<coherent(device) device") !=
+                         std::string::npos,
+                 "plain accesses beside a device fence are device-coherent: " + published.error);
+    std::string unpublished_ptx = published_ptx;
+    unpublished_ptx.replace(unpublished_ptx.find("membar.gl"), 9, "membar.cta");
+    const auto unpublished = metal::compile_ptx_to_msl(unpublished_ptx);
+    ok &= expect(unpublished.ok &&
+                     unpublished.source.find("*reinterpret_cast<coherent(device)") ==
+                         std::string::npos,
+                 "a block-scope fence leaves plain accesses ordinary: " + unpublished.error);
+
     const std::string unfenced_acquire_atomic_ptx = R"ptx(
 .version 8.0
 .target sm_80
@@ -4986,6 +5269,7 @@ ret;
                          plain.source.find("#pragma METAL fp contract") == std::string::npos,
                      "unadorned add.f32 stays contractable");
     }
+    ok &= test_differential_fuzz_regressions();
     if (!ok) return 1;
     std::cout << "PTX -> CuMetal IR -> typed MSL tests passed\n";
     return 0;

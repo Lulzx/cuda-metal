@@ -1,0 +1,24 @@
+{
+  "schema": "claimwire-run/v1",
+  "run_id": "coverage_manifest-2061b9bc",
+  "producer": "cumetal.coverage_manifest",
+  "timestamp": "2026-12-23T19:46:54Z",
+  "git_commit": "3cce141",
+  "git_dirty": true,
+  "hardware": "Apple M4 Pro",
+  "command": [
+    "python3",
+    "scripts/claimwire_evidence.py",
+    "coverage-manifest"
+  ],
+  "input_set_digest": "blake3:2061b9bce7dbda106b8eeb8d4d646a5d612f0bf0b5fdc907291f38be2597d403",
+  "input_files": {
+    "scripts/claimwire_evidence.py": "blake3:2387a416e05adf0378063adc7f5d0df8c4553765157ed2ec4ad082fe19fb187e",
+    "tests/cuda_projects/coverage_manifest.json": "blake3:6dbf30b089fc703110d3673364ef7434b61845630bf60c76660cb218d3e84063"
+  },
+  "scalars": {
+    "total": 61.0,
+    "typed_ptx": 58.0,
+    "native_aot": 57.0
+  }
+}

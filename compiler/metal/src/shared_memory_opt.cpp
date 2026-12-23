@@ -13,6 +13,8 @@
 namespace cumetal::metal::detail {
 namespace {
 
+constexpr std::uint64_t kMetalThreadgroupBytes = 32768;
+
 bool parse_immediate_i64(const ir::Operand& operand, std::int64_t* out) {
     if (operand.kind != ir::OperandKind::kImmediate) return false;
     try {
@@ -26,6 +28,25 @@ bool parse_immediate_i64(const ir::Operand& operand, std::int64_t* out) {
     }
 }
 
+bool is_threadgroup_pointer(const ir::Type& type) {
+    return type.is_pointer() && type.address_space == ir::AddressSpace::kThreadgroup;
+}
+
+// Whether the operation derives a threadgroup address directly from an
+// allocation's symbol: `&tile` itself, or `&tile` plus an offset when the
+// importer folded the first index into the same operation. The offset, when
+// present, is part of the address and must not be dropped.
+bool is_symbol_address(const ir::Operation& operation) {
+    if (operation.operands.empty() || operation.results.size() != 1 ||
+        operation.operands.front().kind != ir::OperandKind::kSymbol ||
+        operation.result_types.empty() ||
+        !is_threadgroup_pointer(operation.result_types.front()))
+        return false;
+    if (operation.opcode == ir::OpCode::kPointerOffset)
+        return operation.operands.size() == 2;
+    return operation.operands.size() == 1;
+}
+
 // Byte offset expressed as const_bytes + index * index_scale.
 struct OffsetDesc {
     std::int64_t const_bytes = 0;
@@ -33,8 +54,8 @@ struct OffsetDesc {
     std::int64_t index_scale = 1;
 };
 
+// An address as an allocation plus a byte offset from the allocation's start.
 struct TgDesc {
-    ir::ValueId root = ir::kInvalidValue;
     std::string allocation;
     OffsetDesc offset;
 };
@@ -91,6 +112,18 @@ class FunctionView {
         return std::nullopt;
     }
 
+    // Whether a conversion only widens an integer, so that equal inputs and
+    // equal results mean the same index. A narrowing one (`(uchar)i`) does not.
+    bool is_widening(const ir::Operation& operation) const {
+        if (operation.opcode != ir::OpCode::kConvert || operation.operands.size() != 1 ||
+            operation.result_types.size() != 1)
+            return false;
+        const ir::Type& from = operation.operands.front().type;
+        const ir::Type& to = operation.result_types.front();
+        return from.kind == ir::TypeKind::kInteger && to.kind == ir::TypeKind::kInteger &&
+               to.bit_width >= from.bit_width;
+    }
+
     std::optional<OffsetDesc> decompose_offset(const ir::Operand& operand,
                                                int depth = 6) const {
         if (const auto immediate = fold_immediate(operand))
@@ -101,8 +134,7 @@ class FunctionView {
         if (found == definers_.end()) return std::nullopt;
         const ir::Operation& definition =
             found->second.first->operations[found->second.second];
-        if (definition.opcode == ir::OpCode::kConvert &&
-            definition.operands.size() == 1)
+        if (is_widening(definition))
             return decompose_offset(definition.operands.front(), depth - 1);
         if (definition.opcode == ir::OpCode::kMul &&
             definition.operands.size() == 2) {
@@ -120,8 +152,7 @@ class FunctionView {
                         if (index_def == definers_.end()) break;
                         const ir::Operation& index_op = index_def->second.first
                             ->operations[index_def->second.second];
-                        if (index_op.opcode == ir::OpCode::kConvert &&
-                            index_op.operands.size() == 1 &&
+                        if (is_widening(index_op) &&
                             index_op.operands.front().kind ==
                                 ir::OperandKind::kValue) {
                             index = index_op.operands.front().value;
@@ -181,10 +212,9 @@ class FunctionView {
         OffsetDesc result;
         result.const_bytes = lhs.const_bytes + rhs.const_bytes;
         if (lhs.index && rhs.index) {
-            if (*lhs.index != *rhs.index || lhs.index_scale != rhs.index_scale)
-                return std::nullopt;
+            if (*lhs.index != *rhs.index) return std::nullopt;
             result.index = lhs.index;
-            result.index_scale = lhs.index_scale;
+            result.index_scale = lhs.index_scale + rhs.index_scale;
         } else if (lhs.index) {
             result = lhs;
             result.const_bytes += rhs.const_bytes;
@@ -256,19 +286,15 @@ class FunctionView {
     void build_descriptors() {
         for (const ir::BasicBlock& block : function_.blocks) {
             for (const ir::Operation& operation : block.operations) {
-                if (operation.results.empty() || operation.operands.empty())
-                    continue;
-                if (operation.operands.front().kind != ir::OperandKind::kSymbol)
-                    continue;
-                if (operation.result_types.empty() ||
-                    !operation.result_types.front().is_pointer() ||
-                    operation.result_types.front().address_space !=
-                        ir::AddressSpace::kThreadgroup)
-                    continue;
-                descriptors_[operation.results.front()] = TgDesc{
-                    .root = operation.results.front(),
-                    .allocation = operation.operands.front().text,
-                    .offset = OffsetDesc{}};
+                if (!is_symbol_address(operation)) continue;
+                OffsetDesc offset;
+                if (operation.opcode == ir::OpCode::kPointerOffset) {
+                    const auto described = decompose_offset(operation.operands[1]);
+                    if (!described) continue;
+                    offset = *described;
+                }
+                descriptors_[operation.results.front()] =
+                    TgDesc{.allocation = operation.operands.front().text, .offset = offset};
             }
         }
         bool changed = true;
@@ -542,6 +568,19 @@ std::set<std::string> coalesce_block(ir::BasicBlock& block,
             if (is_blocking_op(block.operations[i])) blocked = true;
         }
         if (blocked) continue;
+        // The merged load is emitted at lane 0, whose address is only known to
+        // exist there. Lanes loaded earlier must not have been used yet.
+        if (key.is_load) {
+            std::unordered_set<ir::ValueId> early;
+            for (const std::size_t lane_op : lane_ops)
+                if (lane_op < lane_ops[0])
+                    early.insert(block.operations[lane_op].results.front());
+            bool used = false;
+            for (std::size_t i = first; i < lane_ops[0] && !used && !early.empty(); ++i)
+                for (const ir::Operand& operand : block.operations[i].operands)
+                    used |= operand.kind == ir::OperandKind::kValue && early.contains(operand.value);
+            if (used) continue;
+        }
 
         const ir::Operation& lane0 = block.operations[lane_ops[0]];
         const ir::Type aggregate_type = ir::Type::aggregate(
@@ -628,7 +667,7 @@ std::set<std::string> coalesce_block(ir::BasicBlock& block,
 struct PaddingSite {
     ir::BasicBlock* block;
     std::size_t op_index;
-    ir::ValueId root;
+    ir::Operand root;
     std::vector<ir::Operand> offset_operands;
 };
 
@@ -641,34 +680,28 @@ struct PaddingPlan {
 };
 
 struct ChainWalk {
-    ir::ValueId root;
+    ir::Operand root;  // the allocation's address, with no offset applied
     std::string allocation;
     std::vector<ir::Operand> offset_operands;
-    std::vector<ir::ValueId> chain_values;
 };
 
-// Follow an address value back to its threadgroup symbol root. Returns
-// nullopt when any step is not a plain pointer_offset/convert chain.
-std::optional<ChainWalk> walk_chain(const FunctionView& view,
-                                    const ir::Function& function,
-                                    ir::ValueId address) {
-    (void)function;
+// Follow an address value back to its allocation, collecting every offset on
+// the way. Returns nullopt when any step is not a plain
+// pointer_offset/convert chain.
+std::optional<ChainWalk> walk_chain(const FunctionView& view, ir::ValueId address) {
     ChainWalk walk;
-    walk.root = ir::kInvalidValue;
     ir::ValueId current = address;
     for (int step = 0; step < 16; ++step) {
-        walk.chain_values.push_back(current);
         const ir::Operation* definition = view.definer_of(current);
         if (!definition) return std::nullopt;
-        // Root: an op whose first operand is the allocation symbol.
-        if (!definition->operands.empty() &&
-            definition->operands.front().kind == ir::OperandKind::kSymbol &&
-            !definition->result_types.empty() &&
-            definition->result_types.front().is_pointer() &&
-            definition->result_types.front().address_space ==
-                ir::AddressSpace::kThreadgroup) {
-            walk.root = current;
+        if (is_symbol_address(*definition)) {
             walk.allocation = definition->operands.front().text;
+            if (definition->opcode == ir::OpCode::kPointerOffset) {
+                walk.offset_operands.push_back(definition->operands[1]);
+                walk.root = definition->operands.front();
+            } else {
+                walk.root = ir::Operand::value_ref(current, definition->result_types.front());
+            }
             return walk;
         }
         if (definition->opcode == ir::OpCode::kPointerOffset &&
@@ -690,12 +723,12 @@ std::optional<ChainWalk> walk_chain(const FunctionView& view,
     return std::nullopt;
 }
 
-PaddingPlan analyze_padding(const ir::Function& function,
+PaddingPlan analyze_padding(const FunctionView& view,
                             const std::string& allocation,
                             std::uint64_t byte_size) {
     PaddingPlan plan;
-    FunctionView view(function);
-    std::unordered_set<ir::ValueId> chain_values;
+    const ir::Function& function = view.function();
+    std::unordered_set<const ir::Operation*> remapped;
     for (const ir::BasicBlock& block : function.blocks) {
         for (std::size_t i = 0; i < block.operations.size(); ++i) {
             const ir::Operation& operation = block.operations[i];
@@ -720,7 +753,7 @@ PaddingPlan analyze_padding(const ir::Function& function,
                     ir::AddressSpace::kThreadgroup)
                 continue;
             const std::optional<ChainWalk> walk =
-                walk_chain(view, function, operation.operands.front().value);
+                walk_chain(view, operation.operands.front().value);
             if (!walk) {
                 plan.state = PaddingPlan::State::kPoisoned;
                 return plan;
@@ -750,44 +783,54 @@ PaddingPlan analyze_padding(const ir::Function& function,
                 plan.state = PaddingPlan::State::kPoisoned;
                 return plan;
             }
-            chain_values.insert(walk->chain_values.begin(),
-                                walk->chain_values.end());
+            remapped.insert(&operation);
             plan.sites.push_back({const_cast<ir::BasicBlock*>(&block), i,
                                   walk->root, walk->offset_operands});
         }
     }
-    if (plan.sites.empty()) return plan;
-
-    // Address escapes: chain values may only feed chain steps or the
-    // audited memory accesses themselves.
+    // Address escapes. Every value derived from the allocation, whether or not
+    // an access was reached through it, may only feed another address step or
+    // an access remapped above. Anything else (a call, a tensor-core marker,
+    // a comparison, a branch argument) would still see the unpadded layout.
+    std::unordered_set<ir::ValueId> derived;
+    const auto uses_allocation = [&](const ir::Operand& operand) {
+        return (operand.kind == ir::OperandKind::kValue && derived.contains(operand.value)) ||
+               (operand.kind == ir::OperandKind::kSymbol && operand.text == allocation);
+    };
+    const auto is_address_step = [](const ir::Operation& operation) {
+        return (operation.opcode == ir::OpCode::kPointerOffset ||
+                operation.opcode == ir::OpCode::kConvert ||
+                operation.opcode == ir::OpCode::kAddressSpaceCast ||
+                is_symbol_address(operation)) &&
+               operation.results.size() == 1;
+    };
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (const ir::BasicBlock& block : function.blocks)
+            for (const ir::Operation& operation : block.operations)
+                if (is_address_step(operation) && !operation.operands.empty() &&
+                    uses_allocation(operation.operands.front()))
+                    changed |= derived.insert(operation.results.front()).second;
+    }
     for (const ir::BasicBlock& block : function.blocks) {
         for (const ir::Operation& operation : block.operations) {
-            for (const ir::Operand& operand : operation.operands) {
-                if (operand.kind != ir::OperandKind::kValue ||
-                    !chain_values.contains(operand.value))
+            for (std::size_t i = 0; i < operation.operands.size(); ++i) {
+                if (!uses_allocation(operation.operands[i])) continue;
+                if (i == 0 && (is_address_step(operation) || remapped.contains(&operation)))
                     continue;
-                const bool chain =
-                    (operation.opcode == ir::OpCode::kPointerOffset ||
-                     operation.opcode == ir::OpCode::kConvert ||
-                     operation.opcode == ir::OpCode::kAddressSpaceCast) &&
-                    operand.value == operation.operands.front().value;
-                const bool memory =
-                    (operation.opcode == ir::OpCode::kLoad ||
-                     operation.opcode == ir::OpCode::kStore) &&
-                    operand.value == operation.operands.front().value;
-                if (!chain && !memory) {
-                    plan.state = PaddingPlan::State::kPoisoned;
-                    return plan;
-                }
+                plan.state = PaddingPlan::State::kPoisoned;
+                return plan;
             }
             for (const ir::Successor& successor : operation.successors)
                 for (const ir::ValueId argument : successor.arguments)
-                    if (chain_values.contains(argument)) {
+                    if (derived.contains(argument)) {
                         plan.state = PaddingPlan::State::kPoisoned;
                         return plan;
                     }
         }
     }
+
+    if (plan.sites.empty()) return plan;
 
     std::set<std::int64_t> strides;
     for (const PaddingSite& site : plan.sites) {
@@ -810,7 +853,7 @@ PaddingPlan analyze_padding(const ir::Function& function,
     return plan;
 }
 
-void apply_padding(ir::Function& function, PaddingPlan& plan,
+void apply_padding(PaddingPlan& plan,
                    ir::ValueId* fresh) {
     int shift = 0;
     while ((std::int64_t{1} << shift) < plan.row_bytes) ++shift;
@@ -894,8 +937,7 @@ void apply_padding(ir::Function& function, PaddingPlan& plan,
         ir::Operation address_op =
             make_operation(ir::OpCode::kPointerOffset, access.location);
         const ir::ValueId new_address = (*fresh)++;
-        address_op.operands = {ir::Operand::value_ref(site.root, pointer_type),
-                               padded_operand};
+        address_op.operands = {site.root, padded_operand};
         address_op.results = {new_address};
         address_op.result_types = {pointer_type};
         address_op.attributes["offset_unit"] = "bytes";
@@ -920,10 +962,14 @@ void optimize_threadgroup_memory(ir::Module& module) {
     std::set<std::string> coalesced_allocations;
     for (ir::Function& function : module.functions) {
         ir::ValueId fresh = fresh_start(function);
+        // The view indexes operations by position, so it goes stale only when
+        // a block is rewritten; building one per block is quadratic.
+        std::optional<FunctionView> view;
         for (ir::BasicBlock& block : function.blocks) {
-            FunctionView view(function);
+            if (!view) view.emplace(function);
             const std::set<std::string> touched =
-                coalesce_block(block, view, &fresh);
+                coalesce_block(block, *view, &fresh);
+            if (!touched.empty()) view.reset();
             coalesced_allocations.insert(touched.begin(), touched.end());
         }
     }
@@ -934,14 +980,25 @@ void optimize_threadgroup_memory(ir::Module& module) {
 
     // 2. Bank-conflict padding for static allocations. Analyze every
     // function first; a refusal anywhere leaves the allocation untouched.
+    // Padding must not push a kernel that fits Metal's threadgroup limit onto
+    // the slower device-memory spill variant.
+    std::uint64_t static_bytes = 0;
+    bool has_dynamic = false;
+    for (const ir::GlobalThreadgroup& allocation : module.global_threadgroups) {
+        static_bytes += allocation.byte_size;
+        has_dynamic |= allocation.is_dynamic;
+    }
+    if (has_dynamic) return;
+    std::unordered_map<const ir::Function*, std::optional<FunctionView>> views;
     for (ir::GlobalThreadgroup& allocation : module.global_threadgroups) {
         if (allocation.is_dynamic || allocation.byte_size < 256) continue;
         std::vector<std::pair<ir::Function*, PaddingPlan>> plans;
         std::uint64_t added = 0;
         bool poisoned = false;
         for (ir::Function& function : module.functions) {
-            PaddingPlan plan =
-                analyze_padding(function, allocation.name, allocation.byte_size);
+            auto& view = views[&function];
+            if (!view) view.emplace(function);
+            PaddingPlan plan = analyze_padding(*view, allocation.name, allocation.byte_size);
             if (plan.state == PaddingPlan::State::kPoisoned) {
                 poisoned = true;
                 break;
@@ -955,10 +1012,12 @@ void optimize_threadgroup_memory(ir::Module& module) {
                 plans.emplace_back(&function, std::move(plan));
             }
         }
-        if (poisoned || added == 0) continue;
+        if (poisoned || added == 0 || static_bytes + added > kMetalThreadgroupBytes) continue;
+        static_bytes += added;
         for (auto& [function, plan] : plans) {
             ir::ValueId fresh = fresh_start(*function);
-            apply_padding(*function, plan, &fresh);
+            views[function].reset();
+            apply_padding(plan, &fresh);
             if (function->is_kernel && function->kernel_abi) {
                 // Static threadgroup accounting follows the padded size;
                 // that is what Metal will reserve for this kernel.

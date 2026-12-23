@@ -217,6 +217,18 @@ registrations, disabled tests, and prerequisite skips remain non-passing
 denominator entries. The 90% threshold therefore cannot be met by excluding
 skips from the calculation.
 
+`functional_differential_fuzz` generates random integer kernels, runs each on
+the GPU through the direct `.cu`, typed PTX and legacy PTX paths, and compares
+the results with the same source compiled for the CPU. CTest runs a fixed, small
+seed range. Try more seeds after changing a compiler path:
+
+```bash
+python3 tests/fuzz/cuda_diff_fuzz.py --build-dir build --seeds 1000:1100
+```
+
+A failure names the seed, path and kernel and keeps the generated program. A
+legacy refusal is not a failure; a wrong result, crash or timeout is.
+
 The separate NVIDIA sample gate requires a full `cuda-samples` checkout. The manifest's
 baseline is `NVIDIA/cuda-samples` `b7c5481` (v13.3); v13.4 and later include
 CCCL's `<cuda/cmath>`, which CuMetal does not ship, so check out that commit. It is

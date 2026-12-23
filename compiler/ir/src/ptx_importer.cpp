@@ -1437,6 +1437,11 @@ struct Importer {
                 }
                 block.instructions.push_back(&instruction);
             }
+            block.marks_unreachable =
+                instructions[begin].opcode == "ptx.label" && block.instructions.size() == 1 &&
+                block.instructions.front()->opcode == "exit" &&
+                block.instructions.front()->predicate.empty() &&
+                (end == instructions.size() || instructions[end].opcode == "ptx.label");
             raw_blocks.push_back(std::move(block));
         }
 
@@ -1500,6 +1505,12 @@ struct Importer {
         }
     }
 
+    static bool is_narrow_parameter_load(const Instruction& instruction, const Type& slot) {
+        const Type loaded = ptx_scalar_type(instruction.opcode);
+        return slot.kind == TypeKind::kInteger && loaded.kind == TypeKind::kInteger &&
+               slot.is_scalar() && loaded.bit_width < slot.bit_width;
+    }
+
     static std::optional<Type> declared_register_type(const std::string& name) {
         if (name == "pred") return Type::predicate();
         if (name == "b8" || name == "u8" || name == "s8") return Type::integer(8);
@@ -1546,6 +1557,13 @@ struct Importer {
     static bool is_heap_alloc_callee(const std::string& callee) {
         return callee == "malloc" || callee == "_Znwm" || callee == "_Znam";
     }
+    // WMMA tile markers from runtime/api/mma.h: 8x8 multiply-accumulates over
+    // threadgroup tiles that the MSL emitter turns into simdgroup_matrix
+    // operations. They are declared in PTX and never defined.
+    static bool is_wmma_marker_callee(std::string_view callee) {
+        return callee == "__cumetal_wmma_f32_mma_8x8" || callee == "__cumetal_wmma_bf16_mma_8x8";
+    }
+
     static bool is_heap_free_callee(const std::string& callee) {
         return callee == "free" || callee == "_ZdlPv" || callee == "_ZdaPv" ||
                callee == "_ZdlPvm" || callee == "_ZdaPvm";
@@ -1575,6 +1593,17 @@ struct Importer {
             signature.return_type =
                 Type::pointer(Type::integer(8), AddressSpace::kDevice);
             signature.argument_types = {Type::integer(64)};
+            return signature;
+        }
+        if (is_wmma_marker_callee(callee)) {
+            BuiltinSignature signature;
+            signature.metal_name = callee;
+            signature.return_type = Type::void_type();
+            // destination, A, B
+            signature.argument_types.assign(
+                3, Type::pointer(Type::integer(8), AddressSpace::kThreadgroup));
+            signature.attributes.emplace_back(
+                "wmma_8x8", callee.find("bf16") != std::string::npos ? "bf16" : "f32");
             return signature;
         }
         if (is_heap_free_callee(callee)) {
@@ -1690,12 +1719,11 @@ struct Importer {
         std::unordered_map<ValueId, std::vector<std::size_t>> users;
         std::unordered_set<ValueId> local_address_values;
         for (std::size_t b = 0; b < raw_blocks.size(); ++b) {
-            auto environment = incoming[b];
+            detail::BlockEnvironment environment(incoming[b]);
             for (const auto* instruction : raw_blocks[b].instructions) {
                 Definition definition{instruction, {}};
                 for (const auto& name : ssa_sources(*instruction)) {
-                    if (const auto source = environment.find(name); source != environment.end())
-                        definition.sources[name] = source->second;
+                    if (const auto source = environment.find(name)) definition.sources[name] = *source;
                 }
                 const auto root = root_opcode(instruction->opcode);
                 const std::size_t address_index = root == "st" ? 0 : 1;
@@ -1703,7 +1731,7 @@ struct Importer {
                     instruction->opcode.find(".local") != std::string::npos &&
                     instruction->operands.size() > address_index) {
                     const auto address = environment.find(first_register(instruction->operands[address_index]));
-                    if (address != environment.end()) local_address_values.insert(address->second);
+                    if (address) local_address_values.insert(*address);
                 }
                 const auto& results = instruction_results.at(instruction);
                 const auto destinations = ssa_destinations(*instruction);
@@ -1718,7 +1746,7 @@ struct Importer {
                             return fail(nullptr, demand_collector.reason());
                     }
                 }
-                for (std::size_t i = 0; i < destinations.size(); ++i) environment[destinations[i]] = results[i];
+                for (std::size_t i = 0; i < destinations.size(); ++i) environment.define(destinations[i], results[i]);
                 if (!results.empty()) definitions.push_back(std::move(definition));
             }
         }
@@ -2006,8 +2034,13 @@ struct Importer {
                 }
             } else if (starts_with(instruction.opcode, "ld.param") && instruction.operands.size() >= 2) {
                 const auto name = parameter_name_from_operand(instruction.operands[1]);
-                if (parameter_types.contains(name) && parameter_types.at(name).kind != TypeKind::kAggregate)
-                    inferred = parameter_types.at(name);
+                if (parameter_types.contains(name) && parameter_types.at(name).kind != TypeKind::kAggregate) {
+                    // Clang passes 8- and 16-bit arguments in a .b32 slot and
+                    // reads them back with a narrow load, whose value has the
+                    // destination register's type rather than the slot's.
+                    if (!is_narrow_parameter_load(instruction, parameter_types.at(name)))
+                        inferred = parameter_types.at(name);
+                }
                 else if (const auto slot = loaded_return_slot(instruction)) {
                     const auto returned = definition.sources.find(*slot);
                     if (returned == definition.sources.end() || !value_types.contains(returned->second)) ready = false;
@@ -2085,12 +2118,13 @@ struct Importer {
         // Name the instruction each incoming value came from. A bare
         // "%107=f32 %52=i32" says a join disagreed but not which PTX produced
         // the disagreement, which is the only thing that locates the defect.
-        std::unordered_map<ValueId, const Instruction*> value_origins;
-        if (validate) for (const auto& [instruction, values] : instruction_results)
-            for (const auto value : values) value_origins.emplace(value, instruction);
+        // It searches the whole function, so call it only when reporting a
+        // failure: large kernels have tens of thousands of join inputs.
         const auto describe_origin = [&](ValueId value) -> std::string {
-            const auto found = value_origins.find(value);
-            if (found == value_origins.end() || found->second == nullptr) {
+            const Instruction* origin = nullptr;
+            for (const auto& [instruction, values] : instruction_results)
+                if (std::find(values.begin(), values.end(), value) != values.end()) origin = instruction;
+            if (origin == nullptr) {
                 for (std::size_t b = 0; b < block_arguments.size(); ++b)
                     for (const auto& [argument_name, argument] : block_arguments[b])
                         if (argument == value)
@@ -2098,8 +2132,8 @@ struct Importer {
                                    raw_blocks[b].name + "')";
                 return "";
             }
-            std::string text = " (" + found->second->opcode;
-            for (const auto& operand : found->second->operands) text += " " + trim(operand);
+            std::string text = " (" + origin->opcode;
+            for (const auto& operand : origin->operands) text += " " + trim(operand);
             return text + ")";
         };
         // `p = c ? private : device` is a join no single Metal pointer can
@@ -2155,24 +2189,28 @@ struct Importer {
                         Type::pointer(Type::integer(8), *spaces[1]).str());
         }
         if (validate) for (const auto& join : joins) {
-            std::string evidence;
+            const auto evidence = [&] {
+                std::string text;
+                for (const auto value : join.inputs)
+                    text += " %" + std::to_string(value) + "=" + value_types.at(value).str() + describe_origin(value);
+                return text;
+            };
             bool has_pointer = false, has_nonzero_scalar = false;
             for (const auto value : join.inputs) {
                 if (!value_types.contains(value)) return fail(nullptr, "unresolved PTX incoming type for '" + join.name +
                     "' in block '" + raw_blocks[join.block].name + "', value %" + std::to_string(value) +
                     describe_origin(value));
                 const auto& source = value_types.at(value);
-                evidence += " %" + std::to_string(value) + "=" + source.str() + describe_origin(value);
                 has_pointer |= source.is_pointer();
                 has_nonzero_scalar |= !source.is_pointer() && !integer_zero_values.contains(value);
             }
             if (has_pointer && has_nonzero_scalar)
                 return fail(nullptr, "PTX pointer branch argument requires a pointer or proven null: '" + join.name +
-                    "' in block '" + raw_blocks[join.block].name + "'; incoming" + evidence);
+                    "' in block '" + raw_blocks[join.block].name + "'; incoming" + evidence());
             if (!value_types.contains(join.result)) {
                 request_join_split(join);
                 return fail(nullptr, "conflicting PTX incoming types for '" + join.name + "' in block '" +
-                    raw_blocks[join.block].name + "':" + evidence);
+                    raw_blocks[join.block].name + "':" + evidence());
             }
             const auto& target = value_types.at(join.result);
             for (const auto value : join.inputs) {
@@ -2900,9 +2938,12 @@ struct Importer {
                     // with an output pointer (sincos, modf, frexp) still goes
                     // through the module summary, which refuses it.
                     const auto builtin = cuda_builtin_signature(*target);
-                    if (builtin && std::none_of(builtin->argument_types.begin(),
-                                                builtin->argument_types.end(),
-                                                [](const Type& type) { return type.is_pointer(); })) {
+                    // A WMMA marker touches only threadgroup tiles, never the
+                    // private cells these proofs are about.
+                    if (is_wmma_marker_callee(*target) ||
+                        (builtin && std::none_of(builtin->argument_types.begin(),
+                                                 builtin->argument_types.end(),
+                                                 [](const Type& type) { return type.is_pointer(); }))) {
                         detail::CallEffectSummary pure;
                         pure.complete = true;
                         call_effects.emplace(*target, std::move(pure));
@@ -2931,23 +2972,22 @@ struct Importer {
                     for (const auto predecessor : raw_blocks[b].predecessors)
                         joined_values[value].push_back(outgoing[predecessor].at(name));
                 }
-                auto environment = incoming[b];
+                detail::BlockEnvironment environment(incoming[b]);
                 std::size_t index = 0;
                 for (const auto* instruction : raw_blocks[b].instructions) {
                     positions[instruction] = {b, index++};
                     for (const auto& name : source_registers(*instruction))
-                        if (environment.contains(name)) sources[instruction][name] = environment.at(name);
+                        if (const auto value = environment.find(name)) sources[instruction][name] = *value;
                     if (root_opcode(instruction->opcode) == "setp") {
                         for (const auto& [name, value] : sources[instruction])
                             comparisons[value].push_back(instruction);
                     } else if (is_conditional_branch(*instruction)) {
                         const auto [name, inverted] = normalized_predicate(instruction->predicate);
-                        if (environment.contains(name)) predicate_branches[environment.at(name)].push_back(b);
+                        if (const auto value = environment.find(name)) predicate_branches[*value].push_back(b);
                     }
                     const auto operand_type = [&](const std::string& operand) {
                         const auto value = environment.find(first_register(operand));
-                        if (value != environment.end() && value_types.contains(value->second))
-                            return value_types.at(value->second);
+                        if (value && value_types.contains(*value)) return value_types.at(*value);
                         const auto symbol = parameter_name_from_operand(operand);
                         if (local_depots.contains(symbol))
                             return Type::pointer(Type::integer(8), AddressSpace::kPrivate);
@@ -2970,7 +3010,7 @@ struct Importer {
                     const auto destinations = ssa_destinations(*instruction);
                     const auto& results = instruction_results.at(instruction);
                     for (std::size_t i = 0; i < destinations.size(); ++i) {
-                        environment[destinations[i]] = results[i];
+                        environment.define(destinations[i], results[i]);
                         definitions[results[i]] = instruction;
                     }
                 }
@@ -3610,7 +3650,7 @@ struct Importer {
                 if (!target) return true;
                 const auto callee = device_functions.find(*target);
                 if (callee == device_functions.end())
-                    return !cuda_builtin_signature(*target).has_value();
+                    return !is_wmma_marker_callee(*target) && !cuda_builtin_signature(*target).has_value();
                 if (call->operands.size() < 2 || !positions.contains(call)) return true;
                 const auto names = grouped_names(call->operands.back());
                 const auto [block, before] = positions.at(call);
@@ -4345,30 +4385,52 @@ struct Importer {
         // by growing incoming maps from an initially empty fixed point: a
         // speculative block argument can be created before a dominating value
         // reaches every predecessor and then remain behind as an invalid phi.
-        std::vector<std::set<std::string>> live_in(raw_blocks.size());
-        std::vector<std::set<std::string>> live_out(raw_blocks.size());
+        // Liveness runs on one bit per register. Only a register some block uses
+        // before defining can be live at a block entry. Numbering them in name
+        // order keeps the order in which block arguments get their values.
+        std::set<std::string> names;
+        for (const RawBlock& block : raw_blocks) {
+            names.insert(block.uses_before_definition.begin(), block.uses_before_definition.end());
+        }
+        const std::vector<std::string> registers(names.begin(), names.end());
+        std::unordered_map<std::string, std::size_t> register_indices;
+        for (std::size_t i = 0; i < registers.size(); ++i) register_indices[registers[i]] = i;
+        using Row = std::vector<std::uint64_t>;
+        const Row empty_row((registers.size() + 63) / 64, 0);
+        std::vector<Row> used(raw_blocks.size(), empty_row);
+        std::vector<Row> defined(raw_blocks.size(), empty_row);
+        for (std::size_t b = 0; b < raw_blocks.size(); ++b) {
+            for (const std::string& name : raw_blocks[b].uses_before_definition) {
+                const std::size_t i = register_indices.at(name);
+                used[b][i / 64] |= std::uint64_t{1} << (i % 64);
+            }
+            for (const auto& [name, value] : raw_blocks[b].last_definitions) {
+                (void)value;
+                const auto found = register_indices.find(name);
+                if (found == register_indices.end()) continue;
+                defined[b][found->second / 64] |= std::uint64_t{1} << (found->second % 64);
+            }
+        }
+        std::vector<Row> live_rows = used;
         bool liveness_changed = true;
         while (liveness_changed) {
             liveness_changed = false;
-            for (std::size_t reverse = raw_blocks.size(); reverse > 0; --reverse) {
-                const std::size_t block_index = reverse - 1;
-                const RawBlock& block = raw_blocks[block_index];
-                std::set<std::string> next_out;
-                for (std::size_t successor : block.successors) {
-                    next_out.insert(live_in[successor].begin(), live_in[successor].end());
-                }
-                std::set<std::string> next_in(block.uses_before_definition.begin(),
-                                              block.uses_before_definition.end());
-                for (const std::string& name : next_out) {
-                    if (!block.last_definitions.contains(name)) {
-                        next_in.insert(name);
+            for (std::size_t b = raw_blocks.size(); b-- > 0;) {
+                for (const std::size_t successor : raw_blocks[b].successors) {
+                    for (std::size_t w = 0; w < empty_row.size(); ++w) {
+                        const std::uint64_t added =
+                            live_rows[successor][w] & ~defined[b][w] & ~live_rows[b][w];
+                        if (added == 0) continue;
+                        live_rows[b][w] |= added;
+                        liveness_changed = true;
                     }
                 }
-                if (next_in != live_in[block_index] || next_out != live_out[block_index]) {
-                    live_in[block_index] = std::move(next_in);
-                    live_out[block_index] = std::move(next_out);
-                    liveness_changed = true;
-                }
+            }
+        }
+        std::vector<std::vector<std::string>> live_in(raw_blocks.size());
+        for (std::size_t b = 0; b < raw_blocks.size(); ++b) {
+            for (std::size_t i = 0; i < registers.size(); ++i) {
+                if ((live_rows[b][i / 64] >> (i % 64)) & 1) live_in[b].push_back(registers[i]);
             }
         }
 
@@ -6402,6 +6464,19 @@ struct Importer {
                         std::to_string(byte_offset / loaded_size),
                         Type::integer(32)));
                     }
+                } else if (is_narrow_parameter_load(instruction, argument_type)) {
+                    const auto byte_offset = parameter_slot_offset(
+                        instruction.operands[1], base_register.empty() ? name : base_register);
+                    if (!byte_offset || *byte_offset < 0 ||
+                        static_cast<std::uint64_t>(*byte_offset) + type_size(memory_type) >
+                            type_size(argument_type))
+                        return fail(&instruction, "narrow PTX parameter load exceeds its slot");
+                    Operand bits = Operand::value_ref(argument->second, argument_type);
+                    if (*byte_offset != 0)
+                        bits = expressions.emit(OpCode::kShiftRight, argument_type,
+                            {bits, Operand::immediate(std::to_string(*byte_offset * 8), argument_type)});
+                    operation.opcode = OpCode::kConvert;
+                    operation.operands = {bits};
                 } else {
                     operation.opcode = OpCode::kParameter;
                     operation.operands.push_back(
@@ -7353,10 +7428,8 @@ struct Importer {
             detail::lower_bit_insert(expressions, operation, type, a, b, position, length);
 
         } else if (root == "bfe") {
-            if (instruction.operands.size() != 4 ||
-                has_signed_integer_type(instruction.opcode)) {
-                return fail(&instruction,
-                            "typed PTX bfe currently requires an unsigned source");
+            if (instruction.operands.size() != 4) {
+                return fail(&instruction, "malformed PTX bfe");
             }
             const std::string position_spelling = trim(instruction.operands[2]);
             const std::string width_spelling = trim(instruction.operands[3]);
@@ -7378,12 +7451,18 @@ struct Importer {
             if (position >= type.bit_width || width > type.bit_width - position) {
                 return fail(&instruction, "typed PTX bfe range exceeds its source width");
             }
+            // Signed extraction moves the field to the top of the register and
+            // shifts it back arithmetically; a zero-width field is zero.
+            const bool sign_extend = has_signed_integer_type(instruction.opcode) && width != 0;
             Operation shift;
-            shift.opcode = OpCode::kShiftRight;
+            shift.opcode = sign_extend ? OpCode::kShiftLeft : OpCode::kShiftRight;
             shift.location = operation.location;
             shift.operands = {
                 bit_container_operand(1, type),
-                Operand::immediate(position_spelling, type),
+                Operand::immediate(
+                    sign_extend ? std::to_string(type.bit_width - position - width)
+                                : position_spelling,
+                    type),
             };
             const ValueId shifted = builder.next_value();
             shift.results = {shifted};
@@ -7393,11 +7472,20 @@ struct Importer {
             const std::uint64_t mask =
                 width == 64 ? ~std::uint64_t{0}
                             : (width == 0 ? 0 : ((std::uint64_t{1} << width) - 1));
-            operation.opcode = OpCode::kBitAnd;
-            operation.operands = {
-                Operand::value_ref(shifted, type),
-                Operand::immediate(std::to_string(mask), type),
-            };
+            if (sign_extend) {
+                operation.opcode = OpCode::kShiftRight;
+                operation.attributes["signed"] = "true";
+                operation.operands = {
+                    Operand::value_ref(shifted, type),
+                    Operand::immediate(std::to_string(type.bit_width - width), type),
+                };
+            } else {
+                operation.opcode = OpCode::kBitAnd;
+                operation.operands = {
+                    Operand::value_ref(shifted, type),
+                    Operand::immediate(std::to_string(mask), type),
+                };
+            }
         } else if (root == "abs" || root == "min" || root == "max") {
             const Type type = ptx_scalar_type(instruction.opcode);
             for (std::size_t i = 0; i < operation.results.size(); ++i) {
@@ -7916,13 +8004,27 @@ struct Importer {
                     argument = *aggregate;
                 } else {
                     const auto slot = call_parameter_slots.find(argument_name);
-                    if (slot == call_parameter_slots.end()) {
+                    const Type& declared = signature->argument_types[i];
+                    if (slot != call_parameter_slots.end()) {
+                        argument = slot->second;
+                    } else if (device_functions.contains(callee) && declared.is_scalar() &&
+                               (declared.kind == TypeKind::kInteger ||
+                                declared.kind == TypeKind::kFloat)) {
+                        // Clang writes no st.param for an argument whose value is
+                        // undefined, typically one the callee ignores.
+                        argument = Operand::immediate("0", declared);
+                    } else {
                         return fail(&instruction, "call parameter slot '" +
                                                       argument_name +
                                                       "' was not initialized");
                     }
-                    argument = slot->second;
                 }
+                if (is_wmma_marker_callee(callee) &&
+                    (!argument.type.is_pointer() ||
+                     (argument.type.address_space != AddressSpace::kThreadgroup &&
+                      argument.type.address_space != AddressSpace::kNone)))
+                    return fail(&instruction, "WMMA marker '" + callee +
+                                                  "' requires threadgroup tile pointers");
                 if (address_cancellation_applied && signature->argument_types[i].is_pointer() &&
                     !proven_pointer_or_null(argument))
                     return fail(&instruction, "pointer call argument has an unproven scalar address after cancellation");
@@ -8773,6 +8875,13 @@ struct Importer {
                         if (!aggregate.has_value()) return false;
                         terminator.operands.push_back(*aggregate);
                     } else {
+                        if (!function_return.has_value() && raw_blocks[block_index].marks_unreachable &&
+                            (function.return_type.kind == TypeKind::kInteger ||
+                             function.return_type.kind == TypeKind::kFloat) &&
+                            function.return_type.is_scalar()) {
+                            // No execution reaches this return, so any value does.
+                            function_return = Operand::immediate("0", function.return_type);
+                        }
                         if (!function_return.has_value()) {
                             return fail(
                                 last,

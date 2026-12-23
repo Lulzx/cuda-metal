@@ -1,0 +1,26 @@
+{
+  "schema": "claimwire-run/v1",
+  "run_id": "backend_matrix-6d6f39d1",
+  "producer": "cumetal.backend_matrix",
+  "timestamp": "2026-12-23T19:46:54Z",
+  "git_commit": "3cce141",
+  "git_dirty": true,
+  "hardware": "Apple M4 Pro",
+  "command": [
+    "python3",
+    "scripts/claimwire_evidence.py",
+    "backend-matrix"
+  ],
+  "input_set_digest": "blake3:6d6f39d175e1dd94ddbee164a0e470a5960bd2aaa2d55e773455c71d7e45178a",
+  "input_files": {
+    "scripts/claimwire_evidence.py": "blake3:2387a416e05adf0378063adc7f5d0df8c4553765157ed2ec4ad082fe19fb187e",
+    "tests/cuda_projects/backend_matrix_manifest.txt": "blake3:449d71baaddfbb9804910416cc57bf3f7af164aeaea03b7a6a43c72c99679ecc"
+  },
+  "scalars": {
+    "total": 63.0,
+    "direct_legacy": 0.0,
+    "direct_typed": 63.0,
+    "ptx_legacy": 55.0,
+    "ptx_typed": 62.0
+  }
+}

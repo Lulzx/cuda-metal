@@ -13,7 +13,7 @@ producers:
         - "scripts/claimwire_evidence.py"
     on_stale: error
     epochs:
-      current: backend_matrix-9ffa1f8d
+      current: backend_matrix-6d6f39d1
 
   cumetal.samples_sweep:
     command: ["scripts/claimwire_evidence.py", "samples-sweep"]
@@ -46,7 +46,7 @@ producers:
         - "scripts/claimwire_evidence.py"
     on_stale: error
     epochs:
-      current: coverage_manifest-d265218d
+      current: coverage_manifest-2061b9bc
 
   cumetal.matmul:
     command: ["scripts/claimwire_evidence.py", "matmul"]

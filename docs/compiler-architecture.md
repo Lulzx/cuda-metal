@@ -146,8 +146,8 @@ uses CUDA Clang 21-23:
 <!-- cw:table architecture.backend_matrix -->
 | Input corpus | `legacy` | `cumetal-ir` |
 | --- | ---: | ---: |
-| direct `.cu` | 0/58 | **58/58** |
-| `.cu --cuda-device` / PTX | **50/58** | **57/58** |
+| direct `.cu` | 0/63 | **63/63** |
+| `.cu --cuda-device` / PTX | **55/63** | **62/63** |
 
 All three input shapes therefore default to `cumetal-ir`. In the
 registration JIT the default is typed-first with one legacy retry when the

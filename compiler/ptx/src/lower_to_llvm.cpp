@@ -828,7 +828,8 @@ std::unordered_map<std::string, SharedSymbolInfo> parse_ptx_shared_symbols(
     std::string line;
     while (std::getline(lines, line)) {
         const std::string t = trim(line);
-        if (t.find(".shared") == std::string::npos) continue;
+        // Declarations start with a directive; `cvta.shared.u64 ...` does not.
+        if (t.empty() || t.front() != '.' || t.find(".shared") == std::string::npos) continue;
         const bool is_extern = t.find(".extern") != std::string::npos;
 
         // Determine element byte-size from the PTX declaration type. Clang
@@ -3388,6 +3389,50 @@ class GenericLlvmEmitter {
         return emit_store_reg_bits(os, dst, 64, *src_v, 64);
     }
 
+    // Apple's GPU compiler miscompiles an unsigned 32-bit division whose dividend
+    // folds to a constant in [0xffffff80, 0xffffffff] (see
+    // compiler/metal/src/metal_compiler_guards.h). Halve the dividend first, which keeps
+    // it below 2^31 and stays exact.
+    void emit_exact_division(std::ostringstream& os, const std::string& out, bool divide,
+                             bool is_signed, int bits, const std::string& a,
+                             const std::string& b) {
+        const std::string type = llvm_int_type(bits);
+        const auto op = [&](const std::string& code, const std::string& left,
+                            const std::string& right) {
+            const std::string name = next_tmp("div");
+            os << "  " << name << " = " << code << " " << type << " " << left << ", " << right << "\n";
+            return name;
+        };
+        const auto select = [&](const std::string& condition, const std::string& yes,
+                                const std::string& no) {
+            const std::string name = next_tmp("div");
+            os << "  " << name << " = select i1 " << condition << ", " << type << " " << yes << ", "
+               << type << " " << no << "\n";
+            return name;
+        };
+        std::string n = a, d = b, n_negative, d_negative;
+        if (is_signed) {
+            n_negative = op("icmp slt", a, "0");
+            d_negative = op("icmp slt", b, "0");
+            n = select(n_negative, op("sub", "0", a), a);
+            d = select(d_negative, op("sub", "0", b), b);
+        }
+        const std::string q = op("shl", op("udiv", op("lshr", n, "1"), d), "1");
+        const std::string r = op("sub", n, op("mul", q, d));
+        const std::string carry = op("icmp uge", r, d);
+        std::string value = divide ? select(carry, op("add", q, "1"), q)
+                                   : select(carry, op("sub", r, d), r);
+        if (is_signed) {
+            std::string negate = n_negative;
+            if (divide) {
+                negate = next_tmp("div");
+                os << "  " << negate << " = xor i1 " << n_negative << ", " << d_negative << "\n";
+            }
+            value = select(negate, op("sub", "0", value), value);
+        }
+        os << "  " << out << " = add " << type << " " << value << ", 0\n";
+    }
+
     bool emit_binary_int_op(std::ostringstream& os,
                             const cumetal::ptx::EntryFunction::Instruction& instr,
                             const std::string& llvm_op) {
@@ -3411,7 +3456,13 @@ class GenericLlvmEmitter {
         } else if (llvm_op == "rem") {
             op = opcode_uses_float_math(instr.opcode) ? "frem" : (ty.is_signed ? "srem" : "urem");
         }
-        os << "  " << out << " = " << op << " " << llvm_int_type(bits) << " " << *a << ", " << *b << "\n";
+        const bool integer_division = op == "udiv" || op == "urem" || op == "sdiv" || op == "srem";
+        const bool signed_division = op == "sdiv" || op == "srem";
+        if (integer_division && (bits == 64 || (bits == 32 && !signed_division))) {
+            emit_exact_division(os, out, op.ends_with("div"), signed_division, bits, *a, *b);
+        } else {
+            os << "  " << out << " = " << op << " " << llvm_int_type(bits) << " " << *a << ", " << *b << "\n";
+        }
         if (reg_pointer_as_.count(instr.operands[1]) && (opcode_root(instr.opcode) == "add" || opcode_root(instr.opcode) == "sub")) {
             reg_pointer_as_[dst] = reg_pointer_as_[instr.operands[1]];
             if (reg_local_origin_.count(instr.operands[1])) {
@@ -6297,12 +6348,7 @@ class GenericLlvmEmitter {
             const int input_bits = callee == "__nv_clzll" ? 64 : 32;
             auto value = load_call_slot_value(os, arg_names[0], input_bits);
             if (!value) return fail(instr, callee + " arg missing");
-            const std::string type = llvm_int_type(input_bits);
-            declarations_.insert("declare " + type + " @llvm.ctlz." + type +
-                                 "(" + type + ", i1)");
-            const std::string count = next_tmp("clz");
-            os << "  " << count << " = call " << type << " @llvm.ctlz." << type
-               << "(" << type << " " << *value << ", i1 false)\n";
+            const std::string count = emit_leading_zeros(os, *value, input_bits);
             if (input_bits == 32) return store_ret_bits(count, 32);
             const std::string narrowed = next_tmp("clz_i32");
             os << "  " << narrowed << " = trunc i64 " << count << " to i32\n";
@@ -6455,13 +6501,9 @@ class GenericLlvmEmitter {
         if (callee == "__nv_popc" || callee == "__nv_popcll") {
             if (arg_names.empty()) return fail(instr, callee + " expects 1 arg");
             const int bits = callee == "__nv_popcll" ? 64 : 32;
-            const std::string ty = bits == 64 ? "i64" : "i32";
             auto value = load_call_slot_value(os, arg_names[0], bits);
             if (!value) return fail(instr, callee + " arg missing");
-            declarations_.insert("declare " + ty + " @llvm.ctpop." + ty + "(" + ty + ")");
-            std::string count = next_tmp("popc");
-            os << "  " << count << " = call " << ty << " @llvm.ctpop." << ty << "(" << ty << " "
-               << *value << ")\n";
+            std::string count = emit_population_count(os, *value, bits);
             if (bits == 64) {
                 const std::string narrow = next_tmp("popc_i32");
                 os << "  " << narrow << " = trunc i64 " << count << " to i32\n";
@@ -9162,9 +9204,7 @@ class GenericLlvmEmitter {
         const std::string ty = llvm_int_type(bits);
         auto src = emit_integer_from_any(os, instr.operands[1], bits, false);
         if (!src) return fail(instr, "bfind source unsupported");
-        declarations_.insert("declare " + ty + " @llvm.ctlz." + ty + "(" + ty + ", i1)");
-        const std::string ctlz = next_tmp("bfind_ctlz");
-        os << "  " << ctlz << " = call " << ty << " @llvm.ctlz." << ty << "(" << ty << " " << *src << ", i1 false)\n";
+        const std::string ctlz = emit_leading_zeros(os, *src, bits);
         const std::string msb = next_tmp("bfind_msb");
         os << "  " << msb << " = sub " << ty << " " << (bits - 1) << ", " << ctlz << "\n";
         std::string result = msb;
@@ -9572,6 +9612,56 @@ class GenericLlvmEmitter {
         return emit_store_reg_bits(os, dst, ensure_reg_slot(dst).bits, res, bits);
     }
 
+    // Apple's GPU compiler counts a 16-bit value sign-extended to 32 bits as if
+    // it were zero-extended. Count each half-word separately; see
+    // compiler/metal/src/metal_compiler_guards.h.
+    std::string emit_leading_zeros(std::ostringstream& os, const std::string& value, int bits) {
+        const auto line = [&](const std::string& text) {
+            const std::string name = next_tmp("clz");
+            os << "  " << name << " = " << text << "\n";
+            return name;
+        };
+        if (bits == 64) {
+            const std::string low = line("trunc i64 " + value + " to i32");
+            const std::string high = line("trunc i64 " + line("lshr i64 " + value + ", 32") + " to i32");
+            const std::string high_count = emit_leading_zeros(os, high, 32);
+            const std::string low_count =
+                line("add i32 " + emit_leading_zeros(os, low, 32) + ", 32");
+            const std::string empty = line("icmp eq i32 " + high + ", 0");
+            const std::string count =
+                line("select i1 " + empty + ", i32 " + low_count + ", i32 " + high_count);
+            return line("zext i32 " + count + " to i64");
+        }
+        declarations_.insert("declare i32 @llvm.ctlz.i32(i32, i1)");
+        const std::string big = line("icmp ugt i32 " + value + ", 65535");
+        const std::string upper = line("lshr i32 " + value + ", 16");
+        const std::string half = line("select i1 " + big + ", i32 " + upper + ", i32 " + value);
+        const std::string count = line("call i32 @llvm.ctlz.i32(i32 " + half + ", i1 false)");
+        const std::string skipped = line("select i1 " + big + ", i32 16, i32 0");
+        return line("sub i32 " + count + ", " + skipped);
+    }
+
+    std::string emit_population_count(std::ostringstream& os, const std::string& value, int bits) {
+        const auto line = [&](const std::string& text) {
+            const std::string name = next_tmp("popc");
+            os << "  " << name << " = " << text << "\n";
+            return name;
+        };
+        if (bits == 64) {
+            const std::string low = line("trunc i64 " + value + " to i32");
+            const std::string high = line("trunc i64 " + line("lshr i64 " + value + ", 32") + " to i32");
+            const std::string low_count = emit_population_count(os, low, 32);
+            const std::string high_count = emit_population_count(os, high, 32);
+            return line("zext i32 " + line("add i32 " + low_count + ", " + high_count) + " to i64");
+        }
+        declarations_.insert("declare i32 @llvm.ctpop.i32(i32)");
+        const std::string low = line("and i32 " + value + ", 65535");
+        const std::string high = line("lshr i32 " + value + ", 16");
+        const std::string low_count = line("call i32 @llvm.ctpop.i32(i32 " + low + ")");
+        const std::string high_count = line("call i32 @llvm.ctpop.i32(i32 " + high + ")");
+        return line("add i32 " + low_count + ", " + high_count);
+    }
+
     bool emit_clz(std::ostringstream& os, const cumetal::ptx::EntryFunction::Instruction& instr) {
         if (instr.operands.size() < 2 || !is_register_name(instr.operands[0])) {
             return fail(instr, "clz requires dst and src");
@@ -9579,12 +9669,9 @@ class GenericLlvmEmitter {
         const std::string& dst = instr.operands[0];
         const bool is64 = instr.opcode.find(".b64") != std::string::npos;
         const int bits = is64 ? 64 : 32;
-        const std::string ty = llvm_int_type(bits);
         auto src = emit_integer_from_any(os, instr.operands[1], bits, false);
         if (!src) return fail(instr, "clz source unsupported");
-        declarations_.insert("declare " + ty + " @llvm.ctlz." + ty + "(" + ty + ", i1)");
-        const std::string res = next_tmp("clz");
-        os << "  " << res << " = call " << ty << " @llvm.ctlz." + ty + "(" << ty << " " << *src << ", i1 false)\n";
+        const std::string res = emit_leading_zeros(os, *src, bits);
         std::string res32 = res;
         if (is64) {
             res32 = next_tmp("clz32");
@@ -9600,12 +9687,9 @@ class GenericLlvmEmitter {
         const std::string& dst = instr.operands[0];
         const bool is64 = instr.opcode.find(".b64") != std::string::npos;
         const int bits = is64 ? 64 : 32;
-        const std::string ty = llvm_int_type(bits);
         auto src = emit_integer_from_any(os, instr.operands[1], bits, false);
         if (!src) return fail(instr, "popc source unsupported");
-        declarations_.insert("declare " + ty + " @llvm.ctpop." + ty + "(" + ty + ")");
-        const std::string res = next_tmp("popc");
-        os << "  " << res << " = call " << ty << " @llvm.ctpop." << ty << "(" << ty << " " << *src << ")\n";
+        const std::string res = emit_population_count(os, *src, bits);
         std::string res32 = res;
         if (is64) {
             res32 = next_tmp("popc32");
@@ -11121,6 +11205,15 @@ LowerToLlvmResult lower_ptx_to_llvm_ir(std::string_view ptx, const LowerToLlvmOp
     }
 
     const auto shared_symbols = parse_ptx_shared_symbols(ptx, pipeline.entry_name);
+    // This path places static and dynamic shared memory at offset zero of one
+    // threadgroup buffer, so a kernel using both would overwrite its own data.
+    const auto is_dynamic = [](const auto& symbol) { return symbol.second.size_bytes == 0; };
+    if (std::any_of(shared_symbols.begin(), shared_symbols.end(), is_dynamic) &&
+        !std::all_of(shared_symbols.begin(), shared_symbols.end(), is_dynamic)) {
+        result.error = "the legacy PTX backend does not support static and dynamic "
+                       "shared memory in one kernel";
+        return result;
+    }
 
     const std::string selected_entry_body =
         extract_entry_body(ptx, pipeline.entry_name);
@@ -11591,7 +11684,8 @@ std::size_t compute_static_shared_bytes(std::string_view ptx_text,
     std::string line;
     while (std::getline(lines, line)) {
         const std::string t = trim(line);
-        if (t.find(".shared") == std::string::npos) continue;
+        // Declarations start with a directive; `cvta.shared.u64 ...` does not.
+        if (t.empty() || t.front() != '.' || t.find(".shared") == std::string::npos) continue;
         if (t.find(".extern") != std::string::npos) continue;
 
         // This table has to match parse_ptx_shared_symbols() above, which lays the

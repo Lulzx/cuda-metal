@@ -461,6 +461,57 @@
       "binary": "lanemask",
       "harness": "strict",
       "expect_pattern": "PASS: lanemask special registers"
+    },
+    {
+      "name": "typed_ptx_fp64_switch",
+      "subdir": "typed_ptx_fp64_switch",
+      "source": "typed_ptx_fp64_switch.cu",
+      "binary": "typed_ptx_fp64_switch",
+      "harness": "strict",
+      "expect_pattern": "PASS: typed PTX FP64 bit casts and switch jump tables",
+      "env": {
+        "CUMETAL_FP64_MODE": "fast48"
+      }
+    },
+    {
+      "name": "shared_tiles",
+      "subdir": "shared_tiles",
+      "source": "shared_tiles.cu",
+      "binary": "shared_tiles",
+      "harness": "strict",
+      "expect_pattern": "PASS: shared tile layout on Apple GPU"
+    },
+    {
+      "name": "constant_dividend",
+      "subdir": "constant_dividend",
+      "source": "constant_dividend.cu",
+      "binary": "constant_dividend",
+      "harness": "strict",
+      "expect_pattern": "PASS: constant dividends on Apple GPU"
+    },
+    {
+      "name": "texture_objects",
+      "subdir": "texture_objects",
+      "source": "texture_objects.cu",
+      "binary": "texture_objects",
+      "harness": "strict",
+      "expect_pattern": "PASS: texture object arguments on Apple GPU"
+    },
+    {
+      "name": "bit_counts",
+      "subdir": "bit_counts",
+      "source": "bit_counts.cu",
+      "binary": "bit_counts",
+      "harness": "strict",
+      "expect_pattern": "PASS: bit counts on Apple GPU"
+    },
+    {
+      "name": "loop_exit_values",
+      "subdir": "loop_exit_values",
+      "source": "loop_exit_values.cu",
+      "binary": "loop_exit_values",
+      "harness": "strict",
+      "expect_pattern": "PASS: loop exit values on Apple GPU"
     }
   ]
 }

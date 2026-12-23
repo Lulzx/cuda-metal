@@ -2,6 +2,7 @@
 #include "trap_reporting.h"
 #include "record_contexts.h"
 #include "private_array_scalarize.h"
+#include "metal_compiler_guards.h"
 #include "shared_memory_opt.h"
 #include "cumetal/metal/lower_to_msl.h"
 #include "cumetal/common/compile_trace.h"
@@ -12,6 +13,7 @@
 #include "cumetal/ir/nvvm_importer.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <functional>
 #include <limits>
 #include <map>
@@ -1083,6 +1085,156 @@ MslFunction make_uncontracted_f32_helper(ir::OpCode opcode) {
         opcode == ir::OpCode::kAdd ? "+" : opcode == ir::OpCode::kSub ? "-" : "*",
         MslExpression::identifier("a", f32), MslExpression::identifier("b", f32), f32)));
     return helper;
+}
+
+// Integer values live in unsigned containers, but an unsuffixed C++ literal
+// takes a type that holds its spelling. `v > -2147483648` therefore compares as
+// a signed 64-bit long and is always true, where the IR means 0x80000000u, and
+// a ushort promotes to int before it meets `-5`. Spell the constants whose
+// literal type would change an operator's meaning as their unsigned bits;
+// signed operators cast their operands and so see the same value.
+std::string unsigned_container_literal(std::string spelling, std::uint32_t bits) {
+    if (spelling.empty() || (bits != 8 && bits != 16 && bits != 32 && bits != 64)) return spelling;
+    const bool negative = spelling.front() == '-';
+    const std::string digits = negative ? spelling.substr(1) : spelling;
+    if (digits.empty() || digits.size() > 20 || (digits.size() > 1 && digits.front() == '0') ||
+        !std::all_of(digits.begin(), digits.end(), [](char c) { return c >= '0' && c <= '9'; }))
+        return spelling;
+    errno = 0;
+    const std::uint64_t magnitude = std::strtoull(digits.c_str(), nullptr, 10);
+    if (errno != 0) return spelling;
+    const std::uint64_t value = negative ? 0 - magnitude : magnitude;
+    if (bits < 32) return negative ? std::to_string(value & ((1ull << bits) - 1)) : spelling;
+    const std::uint64_t sign = 1ull << (bits - 1);
+    // Smaller magnitudes fit int (or long), which converts to the container's
+    // type without changing its bits.
+    if (magnitude < sign) return spelling;
+    return bits == 32 ? std::to_string(static_cast<std::uint32_t>(value)) + "u"
+                      : std::to_string(value) + "ul";
+}
+
+bool has_guarded_dividend(const ir::Operation& operation) {
+    return operation.attributes.contains(std::string(detail::kGuardedDividendAttribute));
+}
+
+bool is_signed_operation(const ir::Operation& operation) {
+    const auto found = operation.attributes.find("signed");
+    return found != operation.attributes.end() && found->second == "true";
+}
+
+std::string guarded_division_name(const ir::Operation& operation) {
+    return std::string(operation.opcode == ir::OpCode::kDiv ? "cm_div_" : "cm_rem_") +
+           (is_signed_operation(operation) ? "i" : "u") +
+           std::to_string(operation.operands.front().type.bit_width);
+}
+
+// Exact division through a halved dividend; see metal_compiler_guards.h.
+MslFunction make_guarded_division_helper(const ir::Operation& operation) {
+    const std::uint32_t bits = operation.operands.front().type.bit_width;
+    const bool is_signed = is_signed_operation(operation);
+    const bool divide = operation.opcode == ir::OpCode::kDiv;
+    const MslType bare = MslType::uint(bits);
+    const MslType type = is_signed ? MslType::sint(bits) : bare;
+    const auto id = [&](std::string name) {
+        return MslExpression::identifier(std::move(name), bare);
+    };
+    const auto bin = [&](std::string op, MslExpr left, MslExpr right) {
+        return MslExpression::binary(std::move(op), std::move(left), std::move(right), bare);
+    };
+    const auto number = [&](const char* digits) {
+        return MslExpression::literal(std::string(digits) + (bits == 64 ? "ul" : "u"), bare);
+    };
+    const auto negative = [&](std::string name) {
+        return MslExpression::binary("<", MslExpression::identifier(std::move(name), type),
+                                     MslExpression::literal("0", type), MslType::boolean());
+    };
+    MslFunction helper;
+    helper.name = guarded_division_name(operation);
+    helper.return_type = type;
+    helper.parameters = {{.type = type, .name = "a"}, {.type = type, .name = "b"}};
+    helper.internal_linkage = true;
+    const auto magnitude = [&](std::string name) {
+        const MslExpr raw =
+            MslExpression::cast(bare, MslExpression::identifier(name, type));
+        return is_signed ? MslExpression::conditional(negative(name),
+                                                      bin("-", number("0"), raw), raw, bare)
+                         : raw;
+    };
+    const auto let = [&](std::string name, MslExpr value) {
+        helper.statements.push_back(
+            MslStatement::variable(bare, std::move(name), std::move(value), true));
+    };
+    let("n", magnitude("a"));
+    let("d", magnitude("b"));
+    let("q", bin("<<", bin("/", bin(">>", id("n"), number("1")), id("d")), number("1")));
+    let("r", bin("-", id("n"), bin("*", id("q"), id("d"))));
+    const MslExpr carry = MslExpression::binary(">=", id("r"), id("d"), MslType::boolean());
+    let("m", divide ? MslExpression::conditional(carry, bin("+", id("q"), number("1")), id("q"), bare)
+                    : MslExpression::conditional(carry, bin("-", id("r"), id("d")), id("r"), bare));
+    MslExpr value = id("m");
+    if (is_signed) {
+        // A quotient is negative when the signs differ; a remainder takes the
+        // sign of the dividend.
+        const MslExpr negate =
+            divide ? MslExpression::binary("!=", negative("a"), negative("b"), MslType::boolean())
+                   : negative("a");
+        value = MslExpression::cast(
+            type, MslExpression::conditional(negate, bin("-", number("0"), id("m")), id("m"), bare));
+    }
+    helper.statements.push_back(MslStatement::return_statement(value));
+    return helper;
+}
+
+bool has_guarded_bit_count(const ir::Operation& operation) {
+    return operation.attributes.contains(std::string(detail::kGuardedBitCountAttribute));
+}
+
+std::string guarded_bit_count_name(const ir::Operation& operation) {
+    return "cm_" + operation.attributes.at("callee") +
+           std::to_string(operation.operands.front().type.bit_width);
+}
+
+// Bit counts taken over half-words; see metal_compiler_guards.h. The 64-bit
+// forms call the 32-bit ones, so both are emitted.
+std::vector<MslFunction> make_guarded_bit_count_helpers(const std::string& builtin) {
+    const MslType u32 = MslType::uint(32), u64 = MslType::uint(64);
+    const auto x = [](const MslType& type) { return MslExpression::identifier("x", type); };
+    const auto number = [&](const char* text) { return MslExpression::literal(text, u32); };
+    const auto binary = [](const char* op, MslExpr left, MslExpr right, const MslType& type) {
+        return MslExpression::binary(op, std::move(left), std::move(right), type);
+    };
+    const bool leading = builtin == "clz";
+    const auto make = [&](std::uint32_t bits, MslExpr value) {
+        MslFunction helper;
+        helper.name = "cm_" + builtin + std::to_string(bits);
+        helper.return_type = u32;
+        helper.parameters = {{.type = MslType::uint(bits), .name = "x"}};
+        helper.internal_linkage = true;
+        helper.statements.push_back(MslStatement::return_statement(std::move(value)));
+        return helper;
+    };
+    const MslExpr upper_half = binary(">>", x(u32), number("16u"), u32);
+    const MslExpr low = MslExpression::cast(u32, x(u64));
+    const MslExpr high = MslExpression::cast(u32, binary(">>", x(u64), number("32u"), u64));
+    const std::string narrow = "cm_" + builtin + "32";
+    const MslExpr low_count = MslExpression::call(narrow, {low}, u32);
+    const MslExpr high_count = MslExpression::call(narrow, {high}, u32);
+    if (!leading) {
+        return {make(32, binary("+",
+                                MslExpression::call(
+                                    builtin, {binary("&", x(u32), number("65535u"), u32)}, u32),
+                                MslExpression::call(builtin, {upper_half}, u32), u32)),
+                make(64, binary("+", low_count, high_count, u32))};
+    }
+    const MslExpr big = binary(">", x(u32), number("65535u"), MslType::boolean());
+    return {make(32, binary("-",
+                            MslExpression::call(
+                                builtin,
+                                {MslExpression::conditional(big, upper_half, x(u32), u32)}, u32),
+                            MslExpression::conditional(big, number("16u"), number("0u"), u32), u32)),
+            make(64, MslExpression::conditional(
+                         binary("!=", high, number("0u"), MslType::boolean()), high_count,
+                         binary("+", number("32u"), low_count, u32), u32))};
 }
 
 enum class CtaReduction { kAny, kAll, kCount };
@@ -3277,6 +3429,30 @@ AddressSpaceResolution resolve_generic_address_spaces(ir::Module* module, unsign
     std::unordered_map<std::size_t, std::vector<std::size_t>>
         pointer_memory_slot_address_nodes;
     std::unordered_set<std::size_t> pointer_memory_slots_with_stores;
+    // Accesses at byte offset zero of an address, and address nodes that are a
+    // nonzero or unknown distance from what they were computed from.
+    std::vector<std::pair<std::size_t, ir::Operand>> object_start_stores;
+    struct ObjectStartLoad {
+        std::size_t address = 0;
+        std::size_t loaded = 0;
+        std::optional<std::size_t> slot;
+    };
+    std::vector<ObjectStartLoad> object_start_loads;
+    std::unordered_set<std::size_t> displaced_addresses;
+    for (const ir::Function& function : module->functions) {
+        for (const auto& [value, provenance] : function.pointer_provenance) {
+            const auto node = value_nodes.find(value);
+            if (node != value_nodes.end() && provenance.known_byte_offset != 0)
+                displaced_addresses.insert(node->second);
+        }
+    }
+    const auto object_start = [&](const ir::Operand& address) -> std::optional<std::size_t> {
+        if (address.kind != ir::OperandKind::kValue) return std::nullopt;
+        const auto node = value_nodes.find(address.value);
+        if (node == value_nodes.end() || displaced_addresses.contains(node->second))
+            return std::nullopt;
+        return node->second;
+    };
     for (ir::Function& function : module->functions) {
         auto slot_for = [&](const ir::Operand& address) -> std::optional<std::size_t> {
             if (address.kind != ir::OperandKind::kValue ||
@@ -3326,6 +3502,8 @@ AddressSpaceResolution resolve_generic_address_spaces(ir::Module* module, unsign
                     if (slot.has_value()) {
                         pointer_memory_slots_with_stores.insert(*slot);
                     }
+                    if (const auto address = object_start(operation.operands[0]))
+                        object_start_stores.emplace_back(*address, operation.operands[1]);
                 } else if (operation.opcode == ir::OpCode::kLoad &&
                            !operation.results.empty() &&
                            !operation.result_types.empty() &&
@@ -3335,11 +3513,70 @@ AddressSpaceResolution resolve_generic_address_spaces(ir::Module* module, unsign
                     // type-layout/default slot must not add another producer.
                     if (private_helper_field_loads.contains(operation.results.front())) continue;
                     const auto slot = slot_for(operation.operands[0]);
-                    if (slot.has_value()) {
-                        constraints.flow(*slot,
-                                         value_nodes.at(operation.results.front()));
+                    const std::size_t loaded = value_nodes.at(operation.results.front());
+                    // A load the importer already resolved needs no other source.
+                    const bool resolved =
+                        concrete_value_spaces.contains(operation.results.front());
+                    const auto address = object_start(operation.operands[0]);
+                    if (address && !resolved) {
+                        object_start_loads.push_back({*address, loaded, slot});
+                    } else if (slot.has_value()) {
+                        constraints.flow(*slot, loaded);
                     }
                 }
+            }
+        }
+    }
+
+    // LLVM accesses the first field of an object through the object's own
+    // address, with no GEP to name its layout, so the slots above miss a store
+    // in a caller and a load in a helper. Without this link the load looks as
+    // if nothing ever stored to it and takes the device default below.
+    if (!object_start_loads.empty()) {
+        std::unordered_map<std::size_t, std::vector<std::size_t>> sources;
+        for (const auto& [source, target] : constraints.flows()) sources[target].push_back(source);
+        const auto same_addresses = [&](std::size_t address) {
+            std::unordered_set<std::size_t> visited;
+            std::vector<std::size_t> pending = {address};
+            while (!pending.empty()) {
+                const std::size_t node = pending.back();
+                pending.pop_back();
+                if (!visited.insert(node).second || displaced_addresses.contains(node)) continue;
+                const auto found = sources.find(node);
+                if (found != sources.end())
+                    pending.insert(pending.end(), found->second.begin(), found->second.end());
+            }
+            return visited;
+        };
+        std::unordered_map<std::size_t, std::vector<std::size_t>> stores_by_address;
+        for (std::size_t i = 0; i < object_start_stores.size(); ++i)
+            for (const std::size_t node : same_addresses(object_start_stores[i].first))
+                stores_by_address[node].push_back(i);
+        for (const ObjectStartLoad& load : object_start_loads) {
+            std::unordered_set<std::size_t> linked;
+            bool every_object_stored = true;
+            for (const std::size_t node : same_addresses(load.address)) {
+                const auto stores = stores_by_address.find(node);
+                if (stores == stores_by_address.end()) {
+                    if (!sources.contains(node) || displaced_addresses.contains(node))
+                        every_object_stored = false;
+                    continue;
+                }
+                for (const std::size_t store : stores->second) {
+                    if (linked.insert(store).second &&
+                        !constrain_operand(load.loaded, object_start_stores[store].second)) {
+                        return {false, "pointer field stores incompatible concrete address spaces"};
+                    }
+                }
+            }
+            // An object nothing here stores to was filled in by the host. Its
+            // slot, or an empty node, brings in the device default.
+            const bool slot_has_stores =
+                load.slot.has_value() && pointer_memory_slots_with_stores.contains(*load.slot);
+            if (load.slot.has_value() && (slot_has_stores || !every_object_stored)) {
+                constraints.flow(*load.slot, load.loaded);
+            } else if (!linked.empty() && !every_object_stored) {
+                constraints.flow(constraints.add_node(), load.loaded);
             }
         }
     }
@@ -4048,8 +4285,27 @@ struct AstLowerer {
     std::unordered_set<ir::ValueId> declared_block_arguments;
     std::unordered_map<ir::BlockId, std::size_t> block_indices;
     std::vector<std::vector<std::size_t>> predecessors;
-    std::vector<std::vector<bool>> dominators;
-    std::vector<std::vector<bool>> postdominators;
+    // One bit per block. Dominance is solved by intersecting whole rows, which
+    // has to stay cheap: unrolled kernels reach tens of thousands of blocks.
+    class BlockSet {
+    public:
+        BlockSet() = default;
+        BlockSet(std::size_t count, bool value)
+            : count_(count), words_((count + 63) / 64, value ? ~std::uint64_t{0} : 0) {}
+        std::size_t size() const { return count_; }
+        bool operator[](std::size_t i) const { return (words_[i / 64] >> (i % 64)) & 1; }
+        void insert(std::size_t i) { words_[i / 64] |= std::uint64_t{1} << (i % 64); }
+        void intersect(const BlockSet& other) {
+            for (std::size_t w = 0; w < words_.size(); ++w) words_[w] &= other.words_[w];
+        }
+        bool operator==(const BlockSet&) const = default;
+
+    private:
+        std::size_t count_ = 0;
+        std::vector<std::uint64_t> words_;
+    };
+    std::vector<BlockSet> dominators;
+    std::vector<BlockSet> postdominators;
     std::unordered_set<ir::BlockId> emitted;
     std::unordered_set<ir::BlockId> region_stack;
     struct LoopEscapeContext {
@@ -4075,6 +4331,7 @@ struct AstLowerer {
     bool needs_grid_barrier = false;
     bool needs_cta_any = false;
     bool cfg_dispatcher_mode = false;
+    std::optional<bool> has_device_fence;
     bool predeclared_ssa_storage = false;
     bool force_cfg_dispatcher = false;
     bool barrier_in_call_graph = false;
@@ -4168,6 +4425,42 @@ struct AstLowerer {
         return std::string(callee) + suffix;
     }
 
+    // __threadfence() orders plain accesses for other blocks: a block stores a
+    // value, fences, and sets a flag that another block polls. Metal keeps an
+    // ordinary device access coherent only within its threadgroup, so the other
+    // block could see the flag and still read the old value.
+    MslType memory_access_pointer(const MslType& pointee, MslAddressSpace address_space) {
+        if (!has_device_fence.has_value()) {
+            has_device_fence = std::any_of(
+                function.blocks.begin(), function.blocks.end(), [](const ir::BasicBlock& block) {
+                    return std::any_of(block.operations.begin(), block.operations.end(),
+                                       [](const ir::Operation& operation) {
+                                           return operation.opcode == ir::OpCode::kMetalFence &&
+                                                  operation.memory_scope !=
+                                                      ir::MemoryScope::kThreadgroup;
+                                       });
+                });
+        }
+        MslType pointer = MslType::pointer(pointee, address_space);
+        pointer.device_coherent = address_space == MslAddressSpace::kDevice && *has_device_fence;
+        return pointer;
+    }
+
+    // A literal prints as a signed int. One unsigned operand makes an operation
+    // unsigned, but two literals have none, and a shift takes the type of its
+    // left side alone: `-8 >> n` would shift arithmetically and `-1 < 1` hold.
+    static MslExpr unsigned_constant_operand(const ir::Operation& operation,
+                                             const MslExpr& left, const MslExpr& right) {
+        const ir::Type& type = operation.operands.front().type;
+        const bool shift = operation.opcode == ir::OpCode::kShiftLeft ||
+                           operation.opcode == ir::OpCode::kShiftRight;
+        if (type.kind != ir::TypeKind::kInteger || !type.is_scalar() || type.bit_width < 32 ||
+            !std::holds_alternative<MslLiteral>(left->value) ||
+            (!shift && !std::holds_alternative<MslLiteral>(right->value)))
+            return left;
+        return MslExpression::cast(MslType::uint(type.bit_width), left);
+    }
+
     MslExpr expression_for(const ir::Operand& operand) {
         if (operand.kind == ir::OperandKind::kValue) {
             const auto value = values.find(operand.value);
@@ -4256,6 +4549,8 @@ struct AstLowerer {
                            ? "as_type<float>(0x" + spelling.substr(2) + "u)"
                            : "0x" + spelling.substr(2) + "u";
         }
+        if (operand.type.kind == ir::TypeKind::kInteger && operand.type.is_scalar())
+            spelling = unsigned_container_literal(std::move(spelling), operand.type.bit_width);
         return MslExpression::literal(std::move(spelling), lower_type(operand.type));
     }
 
@@ -4594,6 +4889,14 @@ struct AstLowerer {
                 left = MslExpression::cast(signed_type, left);
                 right = MslExpression::cast(signed_type, right);
                 expression_type = signed_type;
+            }
+            left = unsigned_constant_operand(operation, left, right);
+            if (has_guarded_dividend(operation)) {
+                return declare_result(
+                    operation, MslExpression::cast(
+                                   lower_result_type(operation),
+                                   MslExpression::call(guarded_division_name(operation),
+                                                       {left, right}, expression_type)));
             }
             if ((operation.opcode == ir::OpCode::kShiftLeft ||
                  operation.opcode == ir::OpCode::kShiftRight) &&
@@ -5427,24 +5730,46 @@ struct AstLowerer {
                     operation,
                     MslExpression::cast(lower_result_type(operation), absolute));
             }
+            if (detail::is_bit_count(operation)) {
+                // The cast selects the overload: a bare `1` is an int, and
+                // clz(1) is 31 where a 64-bit count must be 63.
+                const MslType type = MslType::uint(operation.operands.front().type.bit_width);
+                return declare_result(
+                    operation,
+                    MslExpression::cast(
+                        lower_result_type(operation),
+                        MslExpression::call(
+                            has_guarded_bit_count(operation) ? guarded_bit_count_name(operation)
+                                                             : callee->second,
+                            {MslExpression::cast(type, expression_for(operation.operands.front()))},
+                            type)));
+            }
             if (callee->second == "__cumetal_ffs") {
                 if (operation.results.empty() || operation.operands.size() != 1) {
                     fail(&operation, "malformed CUDA ffs builtin");
                     return std::nullopt;
                 }
                 const MslType result_type = lower_result_type(operation);
-                const MslExpr input = expression_for(operation.operands.front());
-                const MslExpr zero = MslExpression::literal("0", input->type);
-                const MslExpr is_zero =
-                    MslExpression::binary("==", input, zero, MslType::boolean());
-                const MslExpr trailing =
-                    MslExpression::call("ctz", {input}, result_type);
-                const MslExpr one = MslExpression::literal("1", result_type);
-                const MslExpr one_based =
-                    MslExpression::binary("+", trailing, one, result_type);
+                const MslExpr input =
+                    MslExpression::cast(MslType::uint(operation.operands.front().type.bit_width),
+                                        expression_for(operation.operands.front()));
+                // The lowest set bit's position, with zero giving 0. Apple's
+                // compiler folds the usual `x == 0 ? 0 : ctz(x) + 1` to 17 or
+                // 33 for some narrowed zeros, so leave it nothing to test.
+                const MslExpr lowest = MslExpression::binary(
+                    "&", input,
+                    MslExpression::binary("-", MslExpression::literal("0", input->type), input,
+                                          input->type),
+                    input->type);
                 return declare_result(
                     operation,
-                    MslExpression::conditional(is_zero, zero, one_based, result_type));
+                    MslExpression::binary(
+                        "-",
+                        MslExpression::literal(
+                            std::to_string(operation.operands.front().type.bit_width), result_type),
+                        MslExpression::cast(result_type,
+                                            MslExpression::call("clz", {lowest}, input->type)),
+                        result_type));
             }
             // Float -> integer with an explicit rounding mode. Two things have
             // to be right and neither is the default. The mode must be a real
@@ -6205,6 +6530,7 @@ struct AstLowerer {
                 left = MslExpression::cast(signed_type, left);
                 right = MslExpression::cast(signed_type, right);
             }
+            left = unsigned_constant_operand(operation, left, right);
             // IEEE unordered and ordered-not-equal predicates. C++ relational
             // operators are the ordered forms and `!=` the unordered one, so
             // the rest are spelled through their complements and
@@ -6581,7 +6907,7 @@ struct AstLowerer {
             const MslExpr source_pointer = expression_for(operation.operands.front());
             const MslAddressSpace address_space =
                 raw_address_space(source_pointer, operation.operands.front());
-            const MslType pointer_type = MslType::pointer(memory_type, address_space);
+            const MslType pointer_type = memory_access_pointer(memory_type, address_space);
             const MslExpr pointer =
                 MslExpression::cast(pointer_type, source_pointer, true);
             MslExpr loaded = MslExpression::unary("*", pointer, memory_type);
@@ -6614,8 +6940,7 @@ struct AstLowerer {
             const MslExpr destination_pointer = expression_for(operation.operands.front());
             const MslAddressSpace address_space =
                 raw_address_space(destination_pointer, operation.operands.front());
-            const MslType pointer_type =
-                MslType::pointer(stored_type, address_space);
+            const MslType pointer_type = memory_access_pointer(stored_type, address_space);
             const MslExpr pointer =
                 MslExpression::cast(pointer_type, destination_pointer, true);
             return MslStatement::assignment(
@@ -7738,9 +8063,28 @@ struct AstLowerer {
         }
     }
 
+    // Undo any alias bind_block_arguments left for this argument, so that it
+    // names its own variable again. A block emitted more than once can be
+    // entered with an alias in one copy and by assignment in another; writing
+    // through the alias would overwrite the incoming value, which may be live.
+    void use_block_argument_storage(const ir::BlockArgument& argument) {
+        const std::string name = value_name(argument.value);
+        values[argument.value] = MslExpression::identifier(
+            name, lower_value_type(argument.value, argument.type));
+        if (is_mixed_pointer(argument.value) && !pointer_specialization.has_value()) {
+            mixed_pointer_tags[argument.value] =
+                MslExpression::identifier(name + "_space", MslType::uint());
+        }
+    }
+
     bool bind_block_arguments(const ir::BasicBlock& block,
                               const ir::Successor* incoming) {
-        if (incoming == nullptr) return true;
+        if (incoming == nullptr) {
+            // The predecessors assigned these arguments.
+            for (const ir::BlockArgument& argument : block.arguments)
+                use_block_argument_storage(argument);
+            return true;
+        }
         if (incoming->arguments.size() != block.arguments.size()) {
             return fail(nullptr, "branch argument count does not match block arguments for '" +
                                      block.name + "'");
@@ -7804,20 +8148,25 @@ struct AstLowerer {
                                      join.name + "'");
         }
         for (std::size_t i = 0; i < join.arguments.size(); ++i) {
+            const MslExpr incoming_value =
+                is_mixed_pointer(join.arguments[i].value) && !pointer_specialization.has_value()
+                    ? nullptr
+                    : expression_for(ir::Operand::value_ref(successor.arguments[i],
+                                                            join.arguments[i].type));
             if (is_mixed_pointer(join.arguments[i].value) &&
                 !pointer_specialization.has_value()) {
                 auto [address, tag] = mixed_pointer_parts(
                     successor.arguments[i], join.arguments[i].type);
+                use_block_argument_storage(join.arguments[i]);
                 statements->push_back(MslStatement::assignment(
                     values.at(join.arguments[i].value), std::move(address)));
                 statements->push_back(MslStatement::assignment(
                     mixed_pointer_tags.at(join.arguments[i].value), std::move(tag)));
                 continue;
             }
+            use_block_argument_storage(join.arguments[i]);
             statements->push_back(MslStatement::assignment(
-                values.at(join.arguments[i].value),
-                expression_for(ir::Operand::value_ref(successor.arguments[i],
-                                                       join.arguments[i].type))));
+                values.at(join.arguments[i].value), incoming_value));
         }
         return true;
     }
@@ -7842,6 +8191,8 @@ struct AstLowerer {
 
     void analyze_cfg() {
         const std::size_t count = function.blocks.size();
+        loop_nodes_cache.clear();
+        loop_exit_cache.clear();
         predecessors.assign(count, {});
         for (std::size_t source = 0; source < count; ++source) {
             const ir::Operation& terminator =
@@ -7851,27 +8202,19 @@ struct AstLowerer {
             }
         }
 
-        dominators.assign(count, std::vector<bool>(count, true));
+        dominators.assign(count, BlockSet(count, true));
         if (count == 0) return;
-        std::fill(dominators[0].begin(), dominators[0].end(), false);
-        dominators[0][0] = true;
+        dominators[0] = BlockSet(count, false);
+        dominators[0].insert(0);
         bool changed = true;
         while (changed) {
             changed = false;
             for (std::size_t block = 1; block < count; ++block) {
-                std::vector<bool> next(count, true);
-                if (predecessors[block].empty()) {
-                    std::fill(next.begin(), next.end(), false);
-                } else {
-                    for (const std::size_t predecessor : predecessors[block]) {
-                        for (std::size_t candidate = 0; candidate < count;
-                             ++candidate) {
-                            next[candidate] =
-                                next[candidate] && dominators[predecessor][candidate];
-                        }
-                    }
+                BlockSet next(count, !predecessors[block].empty());
+                for (const std::size_t predecessor : predecessors[block]) {
+                    next.intersect(dominators[predecessor]);
                 }
-                next[block] = true;
+                next.insert(block);
                 if (next != dominators[block]) {
                     dominators[block] = std::move(next);
                     changed = true;
@@ -7885,31 +8228,26 @@ struct AstLowerer {
         // still writes each one inline, ending in its return, wherever a
         // branch reaches it.
         const std::vector<bool> aborts = abort_regions();
-        postdominators.assign(count, std::vector<bool>(count, true));
+        postdominators.assign(count, BlockSet(count, true));
         for (std::size_t block = 0; block < count; ++block) {
             if (aborts[block]) continue;
             if (!function.blocks[block].operations.back().successors.empty()) continue;
-            std::fill(postdominators[block].begin(),
-                      postdominators[block].end(), false);
-            postdominators[block][block] = true;
+            postdominators[block] = BlockSet(count, false);
+            postdominators[block].insert(block);
         }
         changed = true;
         while (changed) {
             changed = false;
-            for (std::size_t block = 0; block < count; ++block) {
+            // Facts flow from exits to entry, so visit the last blocks first.
+            for (std::size_t block = count; block-- > 0;) {
                 const ir::Operation& terminator =
                     function.blocks[block].operations.back();
                 if (terminator.successors.empty() || aborts[block]) continue;
-                std::vector<bool> next(count, true);
+                BlockSet next(count, true);
                 for (const ir::Successor& successor : terminator.successors) {
-                    const std::size_t target = block_indices.at(successor.block);
-                    for (std::size_t candidate = 0; candidate < count;
-                         ++candidate) {
-                        next[candidate] =
-                            next[candidate] && postdominators[target][candidate];
-                    }
+                    next.intersect(postdominators[block_indices.at(successor.block)]);
                 }
-                next[block] = true;
+                next.insert(block);
                 if (next != postdominators[block]) {
                     postdominators[block] = std::move(next);
                     changed = true;
@@ -7972,7 +8310,26 @@ struct AstLowerer {
                dominators[block][dominator];
     }
 
-    std::unordered_set<std::size_t> natural_loop_nodes(
+    // The emitter asks about the same few headers for every block it visits, so
+    // both queries are cached until analyze_cfg() runs again.
+    mutable std::unordered_map<std::size_t, std::unordered_set<std::size_t>> loop_nodes_cache;
+    mutable std::unordered_map<std::size_t, std::optional<std::size_t>> loop_exit_cache;
+
+    const std::unordered_set<std::size_t>& natural_loop_nodes(std::size_t header_index) const {
+        const auto cached = loop_nodes_cache.find(header_index);
+        if (cached != loop_nodes_cache.end()) return cached->second;
+        return loop_nodes_cache.emplace(header_index, find_loop_nodes(header_index)).first->second;
+    }
+
+    std::optional<std::size_t> natural_loop_exit_index(std::size_t header_index) const {
+        const auto cached = loop_exit_cache.find(header_index);
+        if (cached != loop_exit_cache.end()) return cached->second;
+        const auto exit = find_loop_exit_index(header_index);
+        loop_exit_cache.emplace(header_index, exit);
+        return exit;
+    }
+
+    std::unordered_set<std::size_t> find_loop_nodes(
         std::size_t header_index) const {
         std::unordered_set<std::size_t> nodes = {header_index};
         std::vector<std::size_t> pending;
@@ -8071,10 +8428,10 @@ struct AstLowerer {
         return true;
     }
 
-    std::optional<std::size_t> natural_loop_exit_index(
+    std::optional<std::size_t> find_loop_exit_index(
         std::size_t header_index) const {
         const auto canonical = loop_body_and_exit(header_index);
-        const std::unordered_set<std::size_t> loop =
+        const std::unordered_set<std::size_t>& loop =
             natural_loop_nodes(header_index);
         if (loop.size() <= 1) return canonical ? std::optional(canonical->second) : std::nullopt;
         std::vector<std::size_t> exits;
@@ -8160,6 +8517,7 @@ struct AstLowerer {
             tag_temporaries.push_back(std::nullopt);
         }
         for (std::size_t i = 0; i < header.arguments.size(); ++i) {
+            use_block_argument_storage(header.arguments[i]);
             statements->push_back(MslStatement::assignment(
                 values.at(header.arguments[i].value), temporaries[i]));
             if (tag_temporaries[i].has_value()) {
@@ -8189,12 +8547,10 @@ struct AstLowerer {
         }
         if (!loop_escape_stack.empty() &&
             block_index == loop_escape_stack.back().enclosing_header_index) {
-            if (incoming == nullptr) {
-                return fail(nullptr,
-                            "nested loop reaches its enclosing header without an edge");
-            }
-            if (!assign_loop_arguments(function.blocks[block_index], *incoming,
-                                       statements)) {
+            // Without an edge this is a branch whose arms rejoin at the header.
+            // Each arm has already stored the header's arguments.
+            if (incoming != nullptr &&
+                !assign_loop_arguments(function.blocks[block_index], *incoming, statements)) {
                 return false;
             }
             statements->push_back(MslStatement::assignment(
@@ -8205,13 +8561,8 @@ struct AstLowerer {
         }
         if (active_loop_header_index.has_value() &&
             block_index == *active_loop_header_index) {
-            if (incoming == nullptr) {
-                return fail(nullptr, "loop region reaches header '" +
-                                         function.blocks[block_index].name +
-                                         "' without a backedge");
-            }
-            if (!assign_loop_arguments(function.blocks[block_index], *incoming,
-                                       statements)) {
+            if (incoming != nullptr &&
+                !assign_loop_arguments(function.blocks[block_index], *incoming, statements)) {
                 return false;
             }
             // A backedge nested in a branch whose arms rejoin at the loop exit
@@ -8437,9 +8788,8 @@ struct AstLowerer {
         struct LoopEscapeGuard {
             std::vector<LoopEscapeContext>* stack;
             bool active;
-            ~LoopEscapeGuard() {
-                if (active) stack->pop_back();
-            }
+            void close() { if (active) { stack->pop_back(); active = false; } }
+            ~LoopEscapeGuard() { close(); }
         } escape_guard{&loop_escape_stack, exits_enclosing_loop};
 
         // Keep distinct exit paths outside the loop instead of copying every
@@ -8475,6 +8825,10 @@ struct AstLowerer {
         } deferred_guard{&deferred_loop_exits, deferred.has_value()};
         const auto emit_deferred_exits = [&]() {
             deferred_guard.close();
+            // These paths run after the inner loop. One that reaches the
+            // enclosing header continues that loop directly; the escape used
+            // inside the inner loop would break out of the enclosing one.
+            escape_guard.close();
             if (!deferred) return true;
             for (const auto& [target, index] : deferred->targets) {
                 if (target == exit_index) continue;
@@ -8770,6 +9124,17 @@ struct AstLowerer {
 
     bool emit_cfg_dispatcher(std::vector<MslStmt>* statements) {
         cfg_dispatcher_mode = true;
+        // Every value lives in a function-scope local that one switch case
+        // assigns and another reads. Apple's compiler does not see that the
+        // state variable orders those cases: it takes a local without an
+        // initializer as undefined on the later case and folds it to zero.
+        for (MslStmt& statement : *statements) {
+            auto* declaration = std::get_if<MslVariableDeclaration>(&statement->value);
+            if (declaration != nullptr && !declaration->initializer.has_value() &&
+                !declaration->name.ends_with("_storage")) {
+                declaration->initializer = MslExpression::literal("{}", declaration->type);
+            }
+        }
         const MslExpr state = MslExpression::identifier("cm_block_state", MslType::uint());
         statements->push_back(MslStatement::variable(
             MslType::uint(), "cm_block_state",
@@ -9139,7 +9504,7 @@ struct AstLowerer {
                 .attributes = {MslAttribute{.name = "buffer", .index = kSharedSpillBindingIndex}},
             });
         } else if (required_shared != shared_usage.end()) {
-            std::size_t dynamic_shared_count = 0;
+            std::string first_dynamic_shared;
             for (const std::string& global : required_shared->second) {
                 const std::string name = shared_parameter_name(global);
                 if (function.is_kernel) {
@@ -9156,13 +9521,17 @@ struct AstLowerer {
                         };
                     }
                     if (declaration->is_dynamic) {
-                        ++dynamic_shared_count;
-                        if (dynamic_shared_count > 1) {
-                            return LowerToMslResult{
-                                .error = "multiple dynamic threadgroup globals are "
-                                         "ambiguous for Metal threadgroup binding 0",
-                            };
+                        // CUDA starts every extern __shared__ array at the same
+                        // address, so further ones are names for the first.
+                        if (!first_dynamic_shared.empty()) {
+                            const MslType bytes = MslType::pointer(
+                                MslType::uint(8), MslAddressSpace::kThreadgroup);
+                            output.statements.push_back(MslStatement::variable(
+                                bytes, name,
+                                MslExpression::identifier(first_dynamic_shared, bytes)));
+                            continue;
                         }
+                        first_dynamic_shared = name;
                         output.parameters.push_back({
                             .type = MslType::pointer(MslType::uint(8),
                                                      MslAddressSpace::kThreadgroup),
@@ -10000,6 +10369,14 @@ void mark_native_u64_minmax(ir::Function& function) {
 void mark_warp_aggregated_atomics(ir::Function& function) {
     const std::size_t count = function.blocks.size();
     if (count == 0 || count > 512) return;
+    const bool has_atomics = std::any_of(
+        function.blocks.begin(), function.blocks.end(), [](const ir::BasicBlock& block) {
+            return std::any_of(block.operations.begin(), block.operations.end(),
+                               [](const ir::Operation& operation) {
+                                   return operation.opcode == ir::OpCode::kAtomic;
+                               });
+        });
+    if (!has_atomics) return;
     std::unordered_map<ir::BlockId, std::size_t> index_of;
     for (std::size_t i = 0; i < count; ++i) index_of[function.blocks[i].id] = i;
     std::vector<std::vector<std::size_t>> successors(count), predecessors(count);
@@ -10082,12 +10459,12 @@ void mark_warp_aggregated_atomics(ir::Function& function) {
         }
     }
 
-    // Iterative dominators (entry is block 0).
+    // Iterative dominators (entry is block 0). Every other block has to start
+    // from the full set: from a smaller one the iteration can cycle forever, or
+    // settle on sets that miss a real dominator and hide a divergent branch.
     const std::size_t words = (count + 63) / 64;
     std::vector<std::vector<std::uint64_t>> dominators(
         count, std::vector<std::uint64_t>(words, ~0ull));
-    for (std::size_t i = 0; i < count; ++i)
-        dominators[i][i / 64] = 1ull << (i % 64);
     dominators[0].assign(words, 0);
     dominators[0][0] = 1ull;
     for (bool changed = true; changed;) {
@@ -10207,6 +10584,10 @@ MetalLegalizeResult legalize_for_metal(const ir::Module& module) {
         detail::scalarize_private_arrays(function);
     }
     detail::optimize_threadgroup_memory(result.module);
+    for (ir::Function& function : result.module.functions) {
+        detail::mark_foldable_dividends(function);
+        detail::mark_narrow_bit_counts(function);
+    }
 
     for (ir::Function& function : result.module.functions) {
         remove_unused_pointer_truncations(function);
@@ -10561,6 +10942,8 @@ LowerToMslResult lower_to_msl(const ir::Module& metal_module) {
     bool needs_warp_aggregated_threadgroup = false;
     std::set<ir::OpCode> uncontracted_f32_ops;
     std::set<std::string> bit_op_helpers;
+    std::map<std::string, MslFunction> guarded_divisions;
+    std::set<std::string> guarded_bit_counts;
     std::unordered_set<std::string> warp_aggregated_minmax_helpers;
     std::unordered_set<std::string> wide_atomic_helpers;
     std::vector<MslFunction> wide_atomic_helper_functions;
@@ -10581,6 +10964,11 @@ LowerToMslResult lower_to_msl(const ir::Module& metal_module) {
                     }
                 }
                 if (is_uncontracted_f32_op(operation)) uncontracted_f32_ops.insert(operation.opcode);
+                if (has_guarded_bit_count(operation))
+                    guarded_bit_counts.insert(operation.attributes.at("callee"));
+                if (has_guarded_dividend(operation))
+                    guarded_divisions.try_emplace(guarded_division_name(operation),
+                                                  make_guarded_division_helper(operation));
                 const bool f64_add = is_lock_backed_f64_add(operation);
                 needs_fp64_support |= f64_add;
                 if (f64_add || (operation.opcode == ir::OpCode::kMetalAtomic &&
@@ -10714,6 +11102,11 @@ LowerToMslResult lower_to_msl(const ir::Module& metal_module) {
     }
     for (const ir::OpCode opcode : uncontracted_f32_ops)
         result.ast.functions.push_back(make_uncontracted_f32_helper(opcode));
+    for (const std::string& builtin : guarded_bit_counts)
+        for (MslFunction& helper : make_guarded_bit_count_helpers(builtin))
+            result.ast.functions.push_back(std::move(helper));
+    for (auto& [name, helper] : guarded_divisions)
+        result.ast.functions.push_back(std::move(helper));
     for (const std::string& helper : bit_op_helpers)
         result.ast.functions.push_back(make_bit_op_helper(helper));
     if (needs_device_clock) result.ast.functions.push_back(make_device_clock_helper());
@@ -10884,16 +11277,19 @@ LowerToMslResult lower_to_msl(const ir::Module& metal_module) {
                     barrier_usage.at(function.name));
                 lowerer.trap_polls = trap_graph.polling.contains(function.name);
                 LowerToMslResult function_result = lowerer.run();
+                // The dispatcher expresses any control flow, so every way of
+                // failing to recover structured loops falls back to it.
+                static constexpr std::string_view kStructurizationErrors[] = {
+                    "revisits block",         "no forward reconvergence",
+                    "nested loop conditional", "loop structurization",
+                    "general natural loop",   "malformed natural loop header",
+                };
                 const bool structurization_failure =
                     !function_result.ok &&
-                    (function_result.error.find("revisits block") !=
-                         std::string::npos ||
-                     function_result.error.find("no forward reconvergence") !=
-                         std::string::npos ||
-                     function_result.error.find("nested loop conditional") !=
-                         std::string::npos ||
-                     function_result.error.find("loop structurization") !=
-                         std::string::npos);
+                    std::any_of(std::begin(kStructurizationErrors),
+                                std::end(kStructurizationErrors), [&](std::string_view text) {
+                                    return function_result.error.find(text) != std::string::npos;
+                                });
                 if (structurization_failure) {
                     const std::string structurization_error =
                         function_result.error;

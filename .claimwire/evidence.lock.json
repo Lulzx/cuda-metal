@@ -4,10 +4,10 @@
     "cumetal.backend_matrix": {
       "epochs": {
         "current": {
-          "run_id": "backend_matrix-9ffa1f8d",
-          "git_commit": "89da60a",
+          "run_id": "backend_matrix-6d6f39d1",
+          "git_commit": "3cce141",
           "git_dirty": true,
-          "input_set_digest": "blake3:9ffa1f8d68ef9d2b445eef29159716765e040518bf2a473ea11d1188aa3ec81c"
+          "input_set_digest": "blake3:6d6f39d175e1dd94ddbee164a0e470a5960bd2aaa2d55e773455c71d7e45178a"
         }
       }
     },
@@ -34,10 +34,10 @@
     "cumetal.coverage_manifest": {
       "epochs": {
         "current": {
-          "run_id": "coverage_manifest-d265218d",
-          "git_commit": "7ab063b",
+          "run_id": "coverage_manifest-2061b9bc",
+          "git_commit": "3cce141",
           "git_dirty": true,
-          "input_set_digest": "blake3:d265218d2d25846793b5a703d0be27162b4bc1d1e73eb9523b20ffb247e22a26"
+          "input_set_digest": "blake3:2061b9bce7dbda106b8eeb8d4d646a5d612f0bf0b5fdc907291f38be2597d403"
         }
       }
     },
@@ -75,6 +75,14 @@
   "evaluated_claims": {
     "phase4.recorded_pass": {
       "value": 192,
+      "unit": "count"
+    },
+    "corpus_run.typed_ptx_pass": {
+      "value": 58,
+      "unit": "count"
+    },
+    "corpus_run.native_aot_pass": {
+      "value": 57,
       "unit": "count"
     },
     "matmul[mps].time": {
@@ -232,7 +240,7 @@
       "unit": "ratio"
     },
     "matrix.total": {
-      "value": 58,
+      "value": 63,
       "unit": "count",
       "epoch": "current"
     },
@@ -242,17 +250,17 @@
       "epoch": "current"
     },
     "matrix.direct_typed": {
-      "value": 58,
+      "value": 63,
       "unit": "count",
       "epoch": "current"
     },
     "matrix.ptx_legacy": {
-      "value": 50,
+      "value": 55,
       "unit": "count",
       "epoch": "current"
     },
     "matrix.ptx_typed": {
-      "value": 57,
+      "value": 62,
       "unit": "count",
       "epoch": "current"
     },
@@ -277,17 +285,17 @@
       "epoch": "current"
     },
     "corpus.total": {
-      "value": 55,
+      "value": 61,
       "unit": "count",
       "epoch": "current"
     },
     "corpus.typed_ptx": {
-      "value": 52,
+      "value": 58,
       "unit": "count",
       "epoch": "current"
     },
     "corpus.native_aot": {
-      "value": 51,
+      "value": 57,
       "unit": "count",
       "epoch": "current"
     },
@@ -492,23 +500,23 @@
       "context_digest": "blake3:5b90484f57a77cfd1941496fe5e219c1b0977d7d029d906a90591f8e7bfd160b"
     },
     "docs/compiler-architecture.md::table:architecture.backend_matrix::direct `.cu`::`legacy`": {
-      "rendered": "0/58",
-      "rendered_digest": "blake3:054e845b0d85a5e2f18eb22fa3fef72ad26b8d7e9c0a0c48a01b03053d6f3eb9",
+      "rendered": "0/63",
+      "rendered_digest": "blake3:e3075907131830a1d1e191eca63b197bc380906931e67b7c1e52582270c46399",
       "context_digest": "blake3:31e75c35fb7e919f1bc81bfb521e43c819f9b9f01ca589442a9924187dd0826f"
     },
     "docs/compiler-architecture.md::table:architecture.backend_matrix::direct `.cu`::`cumetal-ir`": {
-      "rendered": "**58/58**",
-      "rendered_digest": "blake3:d13a73c81fd1ba562c68da7bba70f2e509eef906dbad490bff889d0341568350",
+      "rendered": "**63/63**",
+      "rendered_digest": "blake3:b361bd521a81805eacfe728981a87e01a5af2a808a7141291acd9ec3112d67b3",
       "context_digest": "blake3:9155d5578ec8526b0aebe956acbe678f6be48b3aee7a820f41c62f52bb5a1dcd"
     },
     "docs/compiler-architecture.md::table:architecture.backend_matrix::`.cu --cuda-device` / PTX::`legacy`": {
-      "rendered": "**50/58**",
-      "rendered_digest": "blake3:585c3c9d557b024ab54325464bcc6cc6c4f51170336685823e6800acdb260fe1",
+      "rendered": "**55/63**",
+      "rendered_digest": "blake3:ba139b338fe6717580f9c6934fdc8b5b561bdd55652c15cdc552697ef2c43872",
       "context_digest": "blake3:b757e4400302783720eeb375c121e32c69e4a4741632e311e6d3724324fe1696"
     },
     "docs/compiler-architecture.md::table:architecture.backend_matrix::`.cu --cuda-device` / PTX::`cumetal-ir`": {
-      "rendered": "**57/58**",
-      "rendered_digest": "blake3:0daa4b663c09e55acd643ee2ff4c4579a338083e6ac3bc0b6f51200838f557f5",
+      "rendered": "**62/63**",
+      "rendered_digest": "blake3:53cfc6efc915fdad8169a14aad39f007ef396f3f1443eb4694d1eea70f8224fa",
       "context_digest": "blake3:bdce3f702c4a167a19bdae350d0d374235835ecda8ab8ca29ded89cbe30e7810"
     },
     "docs/demos.md::block:demos.lammps#0": {
@@ -532,23 +540,23 @@
       "context_digest": "blake3:d8a70511fd164cfe578a7f533bd44ab7d8193ceee744502b51f46c72371d8967"
     },
     "docs/known-gaps/compiler.md::table:known_gaps_compiler.backend_matrix::direct `.cu`::Legacy": {
-      "rendered": "0/58",
-      "rendered_digest": "blake3:054e845b0d85a5e2f18eb22fa3fef72ad26b8d7e9c0a0c48a01b03053d6f3eb9",
+      "rendered": "0/63",
+      "rendered_digest": "blake3:e3075907131830a1d1e191eca63b197bc380906931e67b7c1e52582270c46399",
       "context_digest": "blake3:abfe279f01044b64e2f586527023868253aae07800a16008ded0e57dc938bfee"
     },
     "docs/known-gaps/compiler.md::table:known_gaps_compiler.backend_matrix::direct `.cu`::Typed CuMetal IR": {
-      "rendered": "**58/58**",
-      "rendered_digest": "blake3:d13a73c81fd1ba562c68da7bba70f2e509eef906dbad490bff889d0341568350",
+      "rendered": "**63/63**",
+      "rendered_digest": "blake3:b361bd521a81805eacfe728981a87e01a5af2a808a7141291acd9ec3112d67b3",
       "context_digest": "blake3:a7c0673a1575a5a85dd0133879b54daa9444b54ed3baea8d2847bb12866517ae"
     },
     "docs/known-gaps/compiler.md::table:known_gaps_compiler.backend_matrix::PTX / `--cuda-device`::Legacy": {
-      "rendered": "**50/58**",
-      "rendered_digest": "blake3:585c3c9d557b024ab54325464bcc6cc6c4f51170336685823e6800acdb260fe1",
+      "rendered": "**55/63**",
+      "rendered_digest": "blake3:ba139b338fe6717580f9c6934fdc8b5b561bdd55652c15cdc552697ef2c43872",
       "context_digest": "blake3:0fc5e6d94931781b1e56277d2d485254f8770ea3f30d9074aaac591bd3a92bbb"
     },
     "docs/known-gaps/compiler.md::table:known_gaps_compiler.backend_matrix::PTX / `--cuda-device`::Typed CuMetal IR": {
-      "rendered": "**57/58**",
-      "rendered_digest": "blake3:0daa4b663c09e55acd643ee2ff4c4579a338083e6ac3bc0b6f51200838f557f5",
+      "rendered": "**62/63**",
+      "rendered_digest": "blake3:53cfc6efc915fdad8169a14aad39f007ef396f3f1443eb4694d1eea70f8224fa",
       "context_digest": "blake3:8868447ce462e2aae1f30668d0cb6eab3b6c1b86edb234e8a9a197c050935a18"
     },
     "docs/known-gaps/verification.md::block:known_gaps_verification.denominator#0": {
@@ -742,23 +750,23 @@
       "context_digest": "blake3:7a9c789317475dd5e86e248e23619e3a9b4629e6552b7392f430bcf292da1ffa"
     },
     "docs/spec-closure-roadmap.md::block:roadmap.evidence_boundary#3": {
-      "rendered": "reviewed 58-file production-metallib matrix is 58/58 for direct `.cu` and 57/58 for PTX",
-      "rendered_digest": "blake3:02b23a387e9a936ed860c89c5c0fbbcc59206132e908a5aeee46e52d5d0179b7",
+      "rendered": "reviewed 63-file production-metallib matrix is 63/63 for direct `.cu` and 62/63 for PTX",
+      "rendered_digest": "blake3:0c9137b623f3585331e6decbc5fbdf8d06a04f862db7459b22b131bf4272106a",
       "context_digest": "blake3:53e51b353f952a9515c3440ea7cd70a36e579f8142051698be9636a907103a8d"
     },
     "docs/spec-closure-roadmap.md::block:roadmap.evidence_boundary#4": {
-      "rendered": "legacy PTX backend is 50/58 because",
-      "rendered_digest": "blake3:0c7c16c4ee7b1148cd8a516bcfc48e7652a7619bdd301444877a6843762fc3f9",
+      "rendered": "legacy PTX backend is 55/63 because",
+      "rendered_digest": "blake3:22740476809654bec0ec3512d6006ab246f84e3e4f742073ff72a0a546525b8d",
       "context_digest": "blake3:1609b6cb82cb9a4e21e36974cd8ae4b9095e895df5aa066ba120b65e27c94e70"
     },
     "docs/spec-closure-roadmap.md::block:roadmap.evidence_boundary#5": {
-      "rendered": "corpus now passes 51/51 typed-PTX enrollments",
-      "rendered_digest": "blake3:2f32e8b7e37a8bf9db5a72dfa44be6845b31158a4d1b01da6d92cd628d410629",
+      "rendered": "corpus now passes 58/58 typed-PTX enrollments",
+      "rendered_digest": "blake3:b29f773efa1700b3d9c78e55956b3d12688accbcb0250ce0dc0234aeb4138055",
       "context_digest": "blake3:94e3e75e7c303838716bb354c46cef7c77e2c2dfba17f2c9bcf237d81d1bb471"
     },
     "docs/spec-closure-roadmap.md::block:roadmap.evidence_boundary#6": {
-      "rendered": "49/49 direct native-AOT enrollments",
-      "rendered_digest": "blake3:ddcf9cb29f255140fc0ae37d7c8ff2e2bce2a0dbdd5ffb293236fe07d1f05679",
+      "rendered": "57/57 direct native-AOT enrollments",
+      "rendered_digest": "blake3:7ba8eca0432e4a500fb16cc0d9888cb24af757407a14e0e9ad877d95fffc8fdf",
       "context_digest": "blake3:80f1d1809b99ada1dfb947c71cd269e6d7f9942d9351a394a22b2f039368dae1"
     },
     "docs/spec-closure-roadmap.md::block:roadmap.evidence_boundary#7": {
@@ -777,38 +785,38 @@
       "context_digest": "blake3:58314b1865745b3cdaa5a7c28ed1b49e37ae18ddf45d077120468a14495cf689"
     },
     "docs/status.md::block:status.snapshot#1": {
-      "rendered": "**58/58**, typed PTX **57/58**, legacy PTX **50/58**",
-      "rendered_digest": "blake3:b2c9b4b0fd8924a363955a21283b0c7cc1f3b1ecfc0af3b3c5825b0922e1a2f8",
+      "rendered": "**63/63**, typed PTX **62/63**, legacy PTX **55/63**",
+      "rendered_digest": "blake3:26a82946481a12b92f1a230c02d3f925c8a95122134b6492997aa5fb70a11ccf",
       "context_digest": "blake3:1dd821a5aafe4c957f95c29cca5d001b715595bc9cca388d2864dd900ffe6c19"
     },
     "docs/status.md::block:status.snapshot#2": {
-      "rendered": "typed PTX **51/51** and direct native AOT",
-      "rendered_digest": "blake3:d6e141947f63e5fa63e78b5a408efa0719f090416a2c42f6d83519e6c259f0c5",
+      "rendered": "typed PTX **58/58** and direct native AOT",
+      "rendered_digest": "blake3:907531655a0fcfafa76010db71a00a654bc7d3f8a835029c2ebfd3d44853ac84",
       "context_digest": "blake3:589a17f920f7584ce9c8d29f213766db200f77a2e09a44e6edb7d4dd5b880747"
     },
     "docs/status.md::block:status.snapshot#3": {
-      "rendered": "**49/49** on Apple M4 Pro",
-      "rendered_digest": "blake3:4e73571d242eb7b59d85d4c212573df22af486ee205ecf2f23b64875f5357a97",
+      "rendered": "**57/57** on Apple M4 Pro",
+      "rendered_digest": "blake3:14e14e9a2826324216aeff0f609bbca10fd6f81d5ca656831462f33b377cfe76",
       "context_digest": "blake3:d571e0fd916d07fd7237df0381627650ba8e95b865821c138968c576c18128b7"
     },
     "docs/status/compiler.md::table:status_compiler.backend_matrix::direct `.cu`::Legacy": {
-      "rendered": "0/58",
-      "rendered_digest": "blake3:054e845b0d85a5e2f18eb22fa3fef72ad26b8d7e9c0a0c48a01b03053d6f3eb9",
+      "rendered": "0/63",
+      "rendered_digest": "blake3:e3075907131830a1d1e191eca63b197bc380906931e67b7c1e52582270c46399",
       "context_digest": "blake3:abfe279f01044b64e2f586527023868253aae07800a16008ded0e57dc938bfee"
     },
     "docs/status/compiler.md::table:status_compiler.backend_matrix::direct `.cu`::Typed CuMetal IR": {
-      "rendered": "**58/58**",
-      "rendered_digest": "blake3:d13a73c81fd1ba562c68da7bba70f2e509eef906dbad490bff889d0341568350",
+      "rendered": "**63/63**",
+      "rendered_digest": "blake3:b361bd521a81805eacfe728981a87e01a5af2a808a7141291acd9ec3112d67b3",
       "context_digest": "blake3:a7c0673a1575a5a85dd0133879b54daa9444b54ed3baea8d2847bb12866517ae"
     },
     "docs/status/compiler.md::table:status_compiler.backend_matrix::PTX / `--cuda-device`::Legacy": {
-      "rendered": "**50/58**",
-      "rendered_digest": "blake3:585c3c9d557b024ab54325464bcc6cc6c4f51170336685823e6800acdb260fe1",
+      "rendered": "**55/63**",
+      "rendered_digest": "blake3:ba139b338fe6717580f9c6934fdc8b5b561bdd55652c15cdc552697ef2c43872",
       "context_digest": "blake3:0fc5e6d94931781b1e56277d2d485254f8770ea3f30d9074aaac591bd3a92bbb"
     },
     "docs/status/compiler.md::table:status_compiler.backend_matrix::PTX / `--cuda-device`::Typed CuMetal IR": {
-      "rendered": "**57/58**",
-      "rendered_digest": "blake3:0daa4b663c09e55acd643ee2ff4c4579a338083e6ac3bc0b6f51200838f557f5",
+      "rendered": "**62/63**",
+      "rendered_digest": "blake3:53cfc6efc915fdad8169a14aad39f007ef396f3f1443eb4694d1eea70f8224fa",
       "context_digest": "blake3:8868447ce462e2aae1f30668d0cb6eab3b6c1b86edb234e8a9a197c050935a18"
     },
     "docs/status/verification.md::block:status_verification.gates#0": {
@@ -822,8 +830,8 @@
       "context_digest": "blake3:a0cc66a482ca44a1d04c9b955c35d1c95e472d89f66981b2a827f521d0a8eb38"
     },
     "docs/status/verification.md::block:status_verification.gates#2": {
-      "rendered": "- 58-file four-cell frontend/backend production-metallib matrix",
-      "rendered_digest": "blake3:5e1c8f1fff17b09d02b19b4c92ea4e718dbadd254b71fc1e14bfdf6e0b4d2548",
+      "rendered": "- 63-file four-cell frontend/backend production-metallib matrix",
+      "rendered_digest": "blake3:d57faa0a18860887d4d8d55f67d09d4ff9004b74a97dd59caa4b31e758444afc",
       "context_digest": "blake3:07f3d48f4b0ea637b16b7f4ad84101061056c8eafd2221076e66bfa991306cbf"
     },
     "docs/testing.md::block:testing.phase4#0": {

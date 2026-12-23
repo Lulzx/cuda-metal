@@ -2433,10 +2433,13 @@ int main() {
         metal::compile_nvvm_to_msl(kNvvmMultipleDynamicThreadgroupGlobals,
                                    "multiple-dynamic-threadgroup-globals.ll",
                                    "multiple_dynamic_threadgroup_globals");
-    ok &= expect(!multiple_dynamic_threadgroup_globals.ok &&
-                     multiple_dynamic_threadgroup_globals.error.find(
-                         "multiple dynamic threadgroup globals") != std::string::npos,
-                 "multiple dynamic shared symbols fail instead of aliasing silently");
+    const std::string& aliased = multiple_dynamic_threadgroup_globals.source;
+    ok &= expect(multiple_dynamic_threadgroup_globals.ok &&
+                     aliased.find("[[threadgroup(0)]]") != std::string::npos &&
+                     aliased.find("[[threadgroup(1)]]") == std::string::npos &&
+                     aliased.find("    threadgroup uchar* cm_shared_") != std::string::npos,
+                 "extern shared arrays all start at the one dynamic allocation: " +
+                     multiple_dynamic_threadgroup_globals.error);
 
     const metal::NvvmToMslResult helper_defined_after_kernel =
         metal::compile_nvvm_to_msl(kNvvmHelperDefinedAfterKernel,
@@ -2864,7 +2867,7 @@ declare double @__nv_hypot(double, double)
                      cuda_math.source.find("round(") != std::string::npos &&
                      cuda_math.source.find("pow(") != std::string::npos &&
                      cuda_math.source.find("popcount(") != std::string::npos &&
-                     cuda_math.source.find("ctz(") != std::string::npos &&
+                     cuda_math.source.find("32 - uint(clz(") != std::string::npos &&
                      cuda_math.source.find(" ? ") != std::string::npos,
                  "CUDA math and bit-count declarations map to semantics-correct Metal builtins");
 
@@ -4323,6 +4326,44 @@ DONE:
     } else {
         std::cerr << agg_divergent.error << "\n";
     }
+    // The guard dominates the nested loops, so the atomic inside them is still
+    // divergent. Dominators once started from partial sets: that lost the guard
+    // here, and on other loop nests never terminated.
+    const std::string atomic_guarded_loop_ptx = atomic_ptx_prefix + R"ptx(
+.visible .entry agg_guarded_loop(.param .u64 counter)
+{
+    .reg .b64 %rd<3>;
+    .reg .b32 %r<5>;
+    .reg .pred %p<3>;
+    ld.param.u64 %rd1, [counter];
+    cvta.to.global.u64 %rd2, %rd1;
+    mov.u32 %r1, %tid.x;
+    setp.lt.u32 %p1, %r1, 5;
+    @!%p1 bra DONE;
+    mov.b32 %r3, 0;
+OUTER:
+    mov.b32 %r4, 0;
+INNER:
+    atom.global.add.u32 %r2, [%rd2], 1;
+    add.u32 %r4, %r4, 1;
+    setp.lt.u32 %p2, %r4, 3;
+    @%p2 bra INNER;
+    add.u32 %r3, %r3, 1;
+    setp.lt.u32 %p2, %r3, 4;
+    @%p2 bra OUTER;
+DONE:
+    ret;
+}
+)ptx";
+    const metal::PtxToMslResult agg_guarded_loop =
+        compile_atomic(atomic_guarded_loop_ptx, "agg_guarded_loop");
+    ok &= expect(agg_guarded_loop.ok, "guarded atomic loop PTX lowers");
+    if (agg_guarded_loop.ok) {
+        ok &= expect(agg_guarded_loop.source.find("warp_aggregated") == std::string::npos,
+                     "an atomic loop behind a divergent guard is not warp-aggregated");
+    } else {
+        std::cerr << agg_guarded_loop.error << "\n";
+    }
     const metal::PtxToMslResult agg_lane =
         compile_atomic(atomic_lane_address_ptx, "agg_lane_address");
     ok &= expect(agg_lane.ok, "lane-address atomic PTX lowers");
@@ -4380,6 +4421,53 @@ DONE:
             counted.replace(at, 14, "or.aligned.count");
         ok &= expect(!metal::compile_nvvm_to_msl(counted, "votes.ll", "votes").ok,
                      "a thread-count CTA reduction is refused rather than run on the whole block");
+    }
+
+    {
+        // The caller stores a local's address in the first field of another
+        // local, and the helper loads that field through its own argument.
+        const std::string first_field = R"ll(
+target datalayout = "e-p:64:64-i64:64-v16:16-v32:32-n16:32:64"
+target triple = "nvptx64-nvidia-cuda"
+%struct.State = type { ptr, i32 }
+%struct.Callback = type { ptr, i32 }
+define i32 @read_state(ptr %callback) noinline {
+  %state = load ptr, ptr %callback, align 8
+  %count_at = getelementptr inbounds %struct.State, ptr %state, i32 0, i32 1
+  %count = load i32, ptr %count_at, align 8
+  ret i32 %count
+}
+define ptx_kernel void @first_field(ptr %out, i32 %count) {
+  %state = alloca %struct.State, align 8
+  %callback = alloca %struct.Callback, align 8
+  %count_at = getelementptr inbounds %struct.State, ptr %state, i32 0, i32 1
+  store i32 %count, ptr %count_at, align 8
+  store ptr %state, ptr %callback, align 8
+  %value = call i32 @read_state(ptr %callback)
+  store i32 %value, ptr %out, align 4
+  ret void
+}
+)ll";
+        const auto linked = metal::compile_nvvm_to_msl(first_field, "field.ll", "first_field");
+        const std::size_t body = linked.source.rfind("read_state(\n");
+        const std::string helper = body == std::string::npos
+                                       ? linked.source
+                                       : linked.source.substr(body, linked.source.find("\n}", body) - body);
+        ok &= expect(linked.ok && helper.find("device") == std::string::npos,
+                     "a pointer stored in an object's first field keeps its thread address space "
+                     "in a helper: " + linked.error + helper);
+
+        // Nothing in the module stores to a descriptor the host filled in.
+        std::string host = first_field;
+        const std::string call = "call i32 @read_state(ptr %callback)";
+        host.replace(host.find(call), call.size(), "call i32 @read_state(ptr %out)");
+        const auto supplied = metal::compile_nvvm_to_msl(host, "field.ll", "first_field");
+        const std::size_t host_body = supplied.source.rfind("read_state(\n");
+        ok &= expect(supplied.ok && host_body != std::string::npos &&
+                         supplied.source.substr(host_body).find("device uchar* thread") ==
+                             std::string::npos &&
+                         supplied.source.find("device uchar*", host_body) != std::string::npos,
+                     "a host-supplied first field still points to device memory: " + supplied.error);
     }
 
     if (!ok) return 1;

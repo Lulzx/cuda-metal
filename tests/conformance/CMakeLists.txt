@@ -12,6 +12,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
                     ${CMAKE_CURRENT_SOURCE_DIR}/run_physx_grb.sh
         )
         set_tests_properties(conformance_physx_grb PROPERTIES
+            RESOURCE_LOCK physx_runtime_build
             SKIP_RETURN_CODE 77
             TIMEOUT 1800
             ENVIRONMENT "CUMETAL_BUILD_DIR=${CMAKE_BINARY_DIR}"
@@ -22,6 +23,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
                     ${CMAKE_CURRENT_SOURCE_DIR}/run_physx_grb_friction.sh
         )
         set_tests_properties(conformance_physx_grb_friction PROPERTIES
+            RESOURCE_LOCK physx_runtime_build
             SKIP_RETURN_CODE 77
             TIMEOUT 1800
             ENVIRONMENT "CUMETAL_BUILD_DIR=${CMAKE_BINARY_DIR}"
@@ -32,6 +34,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
                     ${CMAKE_CURRENT_SOURCE_DIR}/run_physx_grb_multibody.sh
         )
         set_tests_properties(conformance_physx_grb_multibody PROPERTIES
+            RESOURCE_LOCK physx_runtime_build
             SKIP_RETURN_CODE 77
             TIMEOUT 1800
             ENVIRONMENT "CUMETAL_BUILD_DIR=${CMAKE_BINARY_DIR}"
@@ -42,6 +45,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
                     ${CMAKE_CURRENT_SOURCE_DIR}/run_physx_grb_stacked.sh
         )
         set_tests_properties(conformance_physx_grb_stacked PROPERTIES
+            RESOURCE_LOCK physx_runtime_build
             SKIP_RETURN_CODE 77
             TIMEOUT 1800
             ENVIRONMENT "CUMETAL_BUILD_DIR=${CMAKE_BINARY_DIR}"
@@ -52,6 +56,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
                     ${CMAKE_CURRENT_SOURCE_DIR}/run_physx_grb_box.sh
         )
         set_tests_properties(conformance_physx_grb_box PROPERTIES
+            RESOURCE_LOCK physx_runtime_build
             SKIP_RETURN_CODE 77
             TIMEOUT 1800
             ENVIRONMENT "CUMETAL_BUILD_DIR=${CMAKE_BINARY_DIR}"
@@ -62,6 +67,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
                     ${CMAKE_CURRENT_SOURCE_DIR}/run_physx_grb_trimesh.sh
         )
         set_tests_properties(conformance_physx_grb_trimesh PROPERTIES
+            RESOURCE_LOCK physx_runtime_build
             SKIP_RETURN_CODE 77
             TIMEOUT 1800
             ENVIRONMENT "CUMETAL_BUILD_DIR=${CMAKE_BINARY_DIR}"
@@ -72,6 +78,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
                     ${CMAKE_CURRENT_SOURCE_DIR}/run_physx_pbd_recreations.sh
         )
         set_tests_properties(conformance_physx_pbd_recreations PROPERTIES
+            RESOURCE_LOCK physx_runtime_build
             SKIP_RETURN_CODE 77
             TIMEOUT 1800
         )

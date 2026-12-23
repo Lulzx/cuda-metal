@@ -2471,7 +2471,10 @@ std::string emit_metal_source_generic(const std::string& entry_name,
     // ── Pass 2: emit Metal source ─────────────────────────────────────────────
 
     std::ostringstream metal;
-    metal << "#include <metal_stdlib>\n#include <metal_atomic>\n\nusing namespace metal;\n\n";
+    const std::string prologue =
+        "#include <metal_stdlib>\n#include <metal_atomic>\n\nusing namespace metal;\n\n";
+    bool needs_exact_division = false;
+    metal << prologue;
     metal << "kernel void " << entry_name << "(\n";
 
     int buf_idx = 0;
@@ -3184,6 +3187,18 @@ std::string emit_metal_source_generic(const std::string& entry_name,
         if (root == "add") { if (!emit_binary_op("+")) return {}; continue; }
         if (root == "sub") { if (!emit_binary_op("-")) return {}; continue; }
         if (root == "mul") { if (!emit_binary_op("*")) return {}; continue; }
+        if ((root == "div" || root == "rem") &&
+            (int_type == "uint" || int_type == "ulong" || int_type == "long")) {
+            // Apple's compiler miscompiles a folded dividend just below 2^32;
+            // see compiler/metal/src/metal_compiler_guards.h.
+            if (ops.size() < 3 || !all_sources_defined(ops, 1)) return {};
+            const std::string dest = get_reg(ops[0]);
+            metal << "    " << result_type(dest) << " " << mvar(dest) << " = cm_exact_" << root
+                  << "<" << int_type << ">(" << typed(ops[1]) << ", " << typed(ops[2]) << ");\n";
+            defined_regs.insert(dest);
+            needs_exact_division = true;
+            continue;
+        }
         if (root == "div") { if (!emit_binary_op("/")) return {}; continue; }
         if (root == "rem") { if (!emit_binary_op("%")) return {}; continue; }
         if (root == "and") { if (!emit_binary_op("&")) return {}; continue; }
@@ -3379,7 +3394,23 @@ std::string emit_metal_source_generic(const std::string& entry_name,
     }
 
     metal << "}\n";
-    return metal.str();
+    std::string source = metal.str();
+    if (needs_exact_division) {
+        source.insert(prologue.size(), R"METAL(template <typename T> static inline T cm_exact_divrem(T a, T b, bool divide) {
+    using U = make_unsigned_t<T>;
+    const bool na = a < T(0), nb = b < T(0);
+    const U n = na ? U(0) - U(a) : U(a), d = nb ? U(0) - U(b) : U(b);
+    U q = ((n >> 1) / d) << 1;
+    U r = n - q * d;
+    if (r >= d) { q += 1; r -= d; }
+    return divide ? T(na != nb ? U(0) - q : q) : T(na ? U(0) - r : r);
+}
+template <typename T> static inline T cm_exact_div(T a, T b) { return cm_exact_divrem<T>(a, b, true); }
+template <typename T> static inline T cm_exact_rem(T a, T b) { return cm_exact_divrem<T>(a, b, false); }
+
+)METAL");
+    }
+    return source;
 }
 
 // Metal has no `double` at any language version, and the generic emitter above
@@ -3526,6 +3557,13 @@ LowerToMetalResult lower_ptx_to_metal_source(std::string_view ptx, const LowerTo
         result.printf_formats = compiled.printf_formats;
         result.uses_device_heap = compiled.uses_device_heap;
         result.uses_device_launch_queue = compiled.uses_device_launch_queue;
+        if (const auto& abi = compiled.gpu_ir.functions.front().kernel_abi; abi.has_value()) {
+            for (const auto& argument : abi->arguments) {
+                if (argument.hidden_role.has_value()) continue;
+                result.argument_is_buffer.push_back(argument.kind ==
+                                                    cumetal::ir::ArgumentKind::kPointer);
+            }
+        }
         const auto& caveats = compiled.gpu_ir.semantic_caveats;
         result.fp64_libdevice_via_f32 =
             std::find(caveats.begin(), caveats.end(),
@@ -3546,6 +3584,12 @@ LowerToMetalResult lower_ptx_to_metal_source(std::string_view ptx, const LowerTo
 
     result.entry_name = pipeline.entry_name;
     result.warnings = pipeline.warnings;
+    // Both legacy emitters take pointer-ness from this metadata.
+    for (const auto& field : pipeline.metadata.fields) {
+        if (field.key.starts_with("kernel.arg.") && field.key.ends_with(".pointer")) {
+            result.argument_is_buffer.push_back(field.value == "true" || field.value == "1");
+        }
+    }
     // This metadata belongs to the PTX kernel ABI, independent of whether the
     // direct-MSL body matches. The registration JIT also uses this result when
     // an LLVM-produced metallib is loaded from the persistent cache.

@@ -133,6 +133,11 @@ def parse_args() -> argparse.Namespace:
         help="return nonzero if this classification is observed",
     )
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument(
+        "--check-manifest",
+        action="store_true",
+        help="validate the manifest against the tree without compiling anything",
+    )
     return parser.parse_args()
 
 
@@ -246,6 +251,9 @@ def main() -> int:
     except ValueError as exc:
         print(f"manifest error: {exc}", file=sys.stderr)
         return 2
+    if args.check_manifest:
+        print(f"PASS: {len(projects)} CUDA fixtures enrolled")
+        return 0
 
     selected = set(args.project)
     known = {project["name"] for project in projects}

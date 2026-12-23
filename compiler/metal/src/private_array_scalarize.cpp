@@ -253,6 +253,12 @@ class Analyzer {
                         access_type = operation.operands[1].type;
                     }
                     if (!scalar_byte_size(access_type)) return std::nullopt;
+                    // ld.local.b8 into a 32-bit register reads one byte of the
+                    // element, not the element.
+                    if (const auto width = operation.attributes.find("memory_bit_width");
+                        width != operation.attributes.end() &&
+                        width->second != std::to_string(access_type.bit_width))
+                        return std::nullopt;
                     if (element_type && *element_type != access_type)
                         return std::nullopt;
                     element_type = access_type;

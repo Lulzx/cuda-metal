@@ -4,6 +4,8 @@
 #include "ptx_instruction.h"
 #include <deque>
 #include <map>
+#include <optional>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -34,6 +36,30 @@ struct RawBlock {
     std::vector<std::size_t> predecessors;
     std::unordered_map<std::string, ValueId> last_definitions;
     std::unordered_set<std::string> uses_before_definition;
+    // Clang lowers `unreachable` to a labelled block holding only `exit`, last
+    // in the function or before another label. An `exit` with code behind it was
+    // written by the user and really ends the thread.
+    bool marks_unreachable = false;
+};
+
+// Reaching SSA values while walking one block: the block's live-in map plus the
+// block's own definitions so far. Large kernels have thousands of registers live
+// across thousands of small blocks, so copying the live-in map for each block
+// makes a walk quadratic. The live-in map must outlive this object.
+class BlockEnvironment {
+public:
+    BlockEnvironment(const std::unordered_map<std::string, ValueId>& live_in) : live_in_(live_in) {}
+
+    [[nodiscard]] std::optional<ValueId> find(const std::string& name) const {
+        if (const auto local = defined_.find(name); local != defined_.end()) return local->second;
+        if (const auto value = live_in_.find(name); value != live_in_.end()) return value->second;
+        return std::nullopt;
+    }
+    void define(const std::string& name, ValueId value) { defined_[name] = value; }
+
+private:
+    const std::unordered_map<std::string, ValueId>& live_in_;
+    std::unordered_map<std::string, ValueId> defined_;
 };
 
 void remove_unreachable_blocks(std::vector<RawBlock>& blocks);

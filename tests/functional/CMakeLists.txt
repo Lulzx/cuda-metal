@@ -4664,6 +4664,46 @@ if(CUMETAL_ENABLE_CUDA_REGISTRATION)
     )
     set_tests_properties(functional_cumetalc_native_aot_shared_spill
         PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "MTL_DEBUG_LAYER=1;CUMETAL_STRICT_THREADGROUP_LIMIT=1")
+    # The same launches with default settings. Up to 64 KB they may use Metal's
+    # oversized threadgroup memory; past that Apple GPUs return wrong data
+    # without an error, so the runtime has to spill on its own.
+    add_test(
+        NAME functional_cumetalc_native_aot_shared_limits
+        COMMAND bash
+                ${CMAKE_CURRENT_SOURCE_DIR}/run_cumetalc_link_executable.sh
+                $<TARGET_FILE:cumetalc>
+                ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/shared_limits.cu
+                ${CMAKE_CURRENT_BINARY_DIR}/cumetalc_native_aot_shared_limits
+                "--expect-output=PASS: shared memory sizes around the threadgroup limits"
+    )
+    set_tests_properties(functional_cumetalc_native_aot_shared_limits
+        PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(
+        NAME functional_wmma_block_gemm
+        COMMAND bash
+                ${CMAKE_CURRENT_SOURCE_DIR}/run_cumetalc_link_executable.sh
+                $<TARGET_FILE:cumetalc>
+                ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/wmma_block_gemm.cu
+                ${CMAKE_CURRENT_BINARY_DIR}/wmma_block_gemm
+                --backend=legacy
+                "--expect-output=PASS: block-level tensor-core GEMM"
+    )
+    set_tests_properties(functional_wmma_block_gemm
+        PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600
+        ENVIRONMENT "CUMETAL_PTX_BACKEND=cumetal-ir")
+    add_test(
+        NAME functional_cumetalc_registration_shared_limits_legacy
+        COMMAND bash
+                ${CMAKE_CURRENT_SOURCE_DIR}/run_cumetalc_link_executable.sh
+                $<TARGET_FILE:cumetalc>
+                ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/shared_limits.cu
+                ${CMAKE_CURRENT_BINARY_DIR}/cumetalc_registration_shared_limits
+                --backend=legacy
+                "--expect-output=PASS: shared memory sizes around the threadgroup limits"
+    )
+    set_tests_properties(functional_cumetalc_registration_shared_limits_legacy
+        PROPERTIES SKIP_RETURN_CODE 77
+        ENVIRONMENT "CUMETAL_PTX_BACKEND=legacy;CUMETAL_LIMITS_MAY_REFUSE=1")
     # Per-launch spill buffers must not exhaust Metal memory over thousands of
     # launches in device-address mode (PhysX's PBD radix sort pattern).
     add_test(

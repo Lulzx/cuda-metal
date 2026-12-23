@@ -87,15 +87,15 @@ bool cancel_same_base_addresses(
     };
 
     for (std::size_t b = 0; b < blocks.size(); ++b) {
-        auto environment = incoming[b];
+        BlockEnvironment environment(incoming[b]);
         for (const auto* instruction : blocks[b].instructions) {
             auto& reaching = sources[instruction];
             for (const auto& name : source_registers(*instruction)) {
                 register_names.insert(name);
                 const auto value = environment.find(name);
-                if (value == environment.end()) continue;
-                reaching[name] = value->second;
-                instruction_users[value->second].push_back(instruction);
+                if (!value) continue;
+                reaching[name] = *value;
+                instruction_users[*value].push_back(instruction);
             }
             const auto destinations = destination_registers(*instruction);
             const auto found = results.find(instruction);
@@ -103,7 +103,7 @@ bool cancel_same_base_addresses(
             for (std::size_t i = 0; i < destinations.size() && i < found->second.size(); ++i) {
                 const auto value = found->second[i];
                 register_names.insert(destinations[i]);
-                environment[destinations[i]] = value;
+                environment.define(destinations[i], value);
                 Node node;
                 node.value = value;
                 node.name = destinations[i];

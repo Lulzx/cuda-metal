@@ -182,6 +182,44 @@ DONE:
                 "axpy_twogid global store to param_1"))
         return 1;
 
+    // The launch marshals arguments by what the compiled kernel binds. A texture
+    // handle and a hash are both a plain .u64 beside Clang's `.ptr` pointers.
+    const std::string handle_ptx = R"PTX(
+.version 8.0
+.target sm_90
+.address_size 64
+.visible .entry handles(
+    .param .u64 .ptr .align 4 handles_param_0,
+    .param .u64 handles_param_1,
+    .param .u64 handles_param_2,
+    .param .u32 handles_param_3
+) {
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<6>;
+    ld.param.b64 %rd1, [handles_param_0];
+    cvta.to.global.u64 %rd2, %rd1;
+    ld.param.b64 %rd3, [handles_param_1];
+    cvta.to.global.u64 %rd4, %rd3;
+    ld.param.b64 %rd5, [handles_param_2];
+    ld.global.b32 %r1, [%rd4];
+    cvt.u32.u64 %r2, %rd5;
+    add.s32 %r3, %r1, %r2;
+    st.global.b32 [%rd2], %r3;
+    ret;
+}
+)PTX";
+    for (const auto backend : {cumetal::ptx::PtxMetalBackend::kCumetalIr,
+                               cumetal::ptx::PtxMetalBackend::kLegacy}) {
+        cumetal::ptx::LowerToMetalOptions opts_handles;
+        opts_handles.entry_name = "handles";
+        opts_handles.backend = backend;
+        const auto handles = cumetal::ptx::lower_ptx_to_metal_source(handle_ptx, opts_handles);
+        if (!expect(handles.ok && handles.argument_is_buffer ==
+                                      std::vector<bool>({true, true, false, false}),
+                    "lowering reports a dereferenced handle as a buffer and a scalar as bytes"))
+            return 1;
+    }
+
     // ── Test 4: unsupported instruction → matched=false (no crash) ───────────
     const std::string unsup_ptx = R"PTX(
 .version 8.0

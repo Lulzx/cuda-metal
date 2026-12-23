@@ -3734,6 +3734,19 @@ cudaError_t validate_threadgroup_memory(const std::string& metallib_path,
 // unaffected by spilling. Otherwise its spill variant runs with __shared__
 // storage in a device buffer; *spill_static_bytes is then set to the
 // variant's static layout size. Without a variant the launch is refused.
+// Metal accepts more threadgroup memory than maxThreadgroupMemoryLength, and
+// Apple GPUs run such launches up to this size. Past it (measured on an M4 Pro)
+// every threadgroup access returns wrong data, while the command buffer still
+// completes without an error.
+static constexpr std::size_t kUsableThreadgroupBytes = 64 * 1024;
+
+static bool exceeds_usable_threadgroup_memory(id<MTLComputePipelineState> pipeline,
+                                              std::size_t dynamic_bytes) {
+    const auto static_bytes = static_cast<std::size_t>(pipeline.staticThreadgroupMemoryLength);
+    return dynamic_bytes > kUsableThreadgroupBytes ||
+           static_bytes > kUsableThreadgroupBytes - dynamic_bytes;
+}
+
 static bool strict_threadgroup_limit_enabled() {
     static const bool enabled = env_truthy(std::getenv("CUMETAL_STRICT_THREADGROUP_LIMIT"));
     return enabled;
@@ -3798,9 +3811,13 @@ static cudaError_t select_launch_pipeline_locked(BackendState& backend,
     // The spill variant keeps __shared__ data in device memory: always correct,
     // but tile-heavy kernels (tensor-core GEMMs) run many times slower than
     // with Metal's oversized threadgroup memory. It is used when the kernel
-    // has no pipeline of its own (static shared memory past the limit), under
-    // MTL_DEBUG_LAYER (which rejects the oversized length), or on request.
-    const bool spill_preferred = own == nullptr || shared_spill_forced();
+    // has no pipeline of its own (static shared memory past the limit), when
+    // the size is past what the GPU can address, under MTL_DEBUG_LAYER (which
+    // rejects the oversized length), or on request.
+    const bool own_unusable =
+        own == nullptr || strict_threadgroup_limit_enabled() ||
+        exceeds_usable_threadgroup_memory(own->pipeline, dynamic_bytes);
+    const bool spill_preferred = own_unusable || shared_spill_forced();
     if (!spill.has_value() || !spill_preferred) {
         *out_entry = own;
         // No spill variant (legacy PTX lowering, hand-written Metal): keep the
@@ -3808,7 +3825,7 @@ static cudaError_t select_launch_pipeline_locked(BackendState& backend,
         // within CUDA's limits (checked by the runtime), and Apple GPUs run
         // such launches in practice, but Metal does not promise it; warn once
         // per kernel so the dependence is visible (docs/known-gaps/runtime.md).
-        if (own != nullptr && status == cudaErrorInvalidValue && !strict_threadgroup_limit_enabled()) {
+        if (!own_unusable && status == cudaErrorInvalidValue) {
             static std::unordered_set<std::string> warned;
             if (warned.insert(cache_key).second) {
                 std::fprintf(stderr,
@@ -3833,7 +3850,7 @@ static cudaError_t select_launch_pipeline_locked(BackendState& backend,
     if (spill_entry == nullptr) {
         // A spill variant that does not build must not make the launch worse
         // than having no variant: use the kernel's own pipeline as above.
-        if (own != nullptr && !strict_threadgroup_limit_enabled()) {
+        if (!own_unusable) {
             static std::unordered_set<std::string> warned;
             if (warned.insert(cache_key).second) {
                 std::fprintf(stderr,
@@ -4631,8 +4648,10 @@ cudaError_t launch_kernel_timed(const std::string& metallib_path,
             check_threadgroup_memory_locked(backend, pipeline, config.shared_memory_bytes, error_message);
         // This path has no spill variant; as in select_launch_pipeline_locked,
         // a size within CUDA's limits but above Metal's goes to Metal unless
-        // CUMETAL_STRICT_THREADGROUP_LIMIT is set.
-        if (shared_status != cudaSuccess && strict_threadgroup_limit_enabled()) {
+        // CUMETAL_STRICT_THREADGROUP_LIMIT is set or the GPU cannot address it.
+        if (shared_status != cudaSuccess &&
+            (strict_threadgroup_limit_enabled() ||
+             exceeds_usable_threadgroup_memory(pipeline, config.shared_memory_bytes))) {
             return shared_status;
         }
         if (cached->uses_trap_status) {

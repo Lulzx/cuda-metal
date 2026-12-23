@@ -4,6 +4,28 @@ include_guard(GLOBAL)
 # Modern Xcode may make `xcrun metal` work without TOOLCHAINS; older/downloaded
 # component layouts require the identifier reported by xcodebuild. The result is
 # applied to every CTest test through ENVIRONMENT_MODIFICATION.
+#
+# An Xcode update removes the downloaded component and changes its identifier.
+# `xcrun -f metal` still finds the stub driver then, so an identifier counts
+# only if the compiler behind it runs; a stale cached one is rediscovered.
+function(cumetal_metal_toolchain_runs identifier out_runs)
+    set(${out_runs} FALSE PARENT_SCOPE)
+    find_program(CUMETAL_XCRUN_EXECUTABLE xcrun)
+    if(NOT CUMETAL_XCRUN_EXECUTABLE)
+        return()
+    endif()
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E env "TOOLCHAINS=${identifier}"
+                "${CUMETAL_XCRUN_EXECUTABLE}" metal --version
+        RESULT_VARIABLE _status
+        OUTPUT_QUIET
+        ERROR_QUIET
+    )
+    if(_status EQUAL 0)
+        set(${out_runs} TRUE PARENT_SCOPE)
+    endif()
+endfunction()
+
 function(cumetal_discover_metal_toolchain out_identifier)
     set(${out_identifier} "" PARENT_SCOPE)
     if(NOT APPLE)
@@ -12,8 +34,17 @@ function(cumetal_discover_metal_toolchain out_identifier)
 
     if(DEFINED CUMETAL_METAL_TOOLCHAIN_IDENTIFIER AND
        NOT CUMETAL_METAL_TOOLCHAIN_IDENTIFIER STREQUAL "")
-        set(${out_identifier} "${CUMETAL_METAL_TOOLCHAIN_IDENTIFIER}" PARENT_SCOPE)
-        return()
+        cumetal_metal_toolchain_runs("${CUMETAL_METAL_TOOLCHAIN_IDENTIFIER}" _runs)
+        if(_runs)
+            set(${out_identifier} "${CUMETAL_METAL_TOOLCHAIN_IDENTIFIER}" PARENT_SCOPE)
+            return()
+        endif()
+        message(WARNING
+            "Metal toolchain ${CUMETAL_METAL_TOOLCHAIN_IDENTIFIER} no longer runs "
+            "(an Xcode update removes it); looking for another. If none is found, run: "
+            "xcodebuild -downloadComponent MetalToolchain")
+        unset(CUMETAL_METAL_TOOLCHAIN_IDENTIFIER CACHE)
+        unset(CUMETAL_METAL_TOOLCHAIN_IDENTIFIER)
     endif()
 
     if(DEFINED ENV{TOOLCHAINS} AND NOT "$ENV{TOOLCHAINS}" STREQUAL "")
@@ -49,18 +80,8 @@ function(cumetal_discover_metal_toolchain out_identifier)
         return()
     endif()
 
-    find_program(CUMETAL_XCRUN_EXECUTABLE xcrun)
-    if(NOT CUMETAL_XCRUN_EXECUTABLE)
-        return()
-    endif()
-    execute_process(
-        COMMAND "${CMAKE_COMMAND}" -E env "TOOLCHAINS=${_identifier}"
-                "${CUMETAL_XCRUN_EXECUTABLE}" -f metal
-        RESULT_VARIABLE _metal_status
-        OUTPUT_QUIET
-        ERROR_QUIET
-    )
-    if(NOT _metal_status EQUAL 0)
+    cumetal_metal_toolchain_runs("${_identifier}" _runs)
+    if(NOT _runs)
         return()
     endif()
 

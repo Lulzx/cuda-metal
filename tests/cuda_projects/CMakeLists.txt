@@ -796,6 +796,20 @@ set_tests_properties(
 # disabled so this measures the compiler rather than compatibility shortcuts.
 find_program(CUMETAL_CUDA_PROJECTS_PYTHON3 python3)
 if(CUMETAL_CUDA_PROJECTS_PYTHON3)
+    # Both corpus gates below are in the slow tier and stop at a manifest error
+    # before running a single project. Catch an unenrolled fixture in the inner
+    # loop, where it is added.
+    add_test(
+        NAME unit_cuda_projects_manifest
+        COMMAND ${CUMETAL_CUDA_PROJECTS_PYTHON3}
+            ${CMAKE_CURRENT_SOURCE_DIR}/sweep_cuda_projects.py --check-manifest
+    )
+    add_test(
+        NAME unit_cuda_projects_sweep_self_test
+        COMMAND ${CUMETAL_CUDA_PROJECTS_PYTHON3}
+            ${CMAKE_CURRENT_SOURCE_DIR}/sweep_cuda_projects.py --self-test
+    )
+
     add_test(
         NAME conformance_cuda_projects_typed_ptx_corpus
         COMMAND ${CUMETAL_CUDA_PROJECTS_PYTHON3}
@@ -910,6 +924,47 @@ add_test(NAME functional_cuda_projects_typed_ptx_fp64_switch
 set_tests_properties(functional_cuda_projects_typed_ptx_fp64_switch PROPERTIES
     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
     ENVIRONMENT "CUMETAL_BUILD_DIR=${CMAKE_BINARY_DIR};CUMETAL_PTX_BACKEND=cumetal-ir;CUMETAL_FP64_MODE=fast48")
+
+# Self-checking fixtures that must agree with the host through both frontends:
+# strict typed PTX behind the registration JIT, and the direct .cu path.
+function(cumetal_add_two_path_fixture NAME EXPECTED)
+    add_test(NAME functional_cuda_projects_${NAME}
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/run_strict_standalone_cu.sh
+            ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR}
+            ${NAME} ${NAME}.cu ${NAME} "${EXPECTED}")
+    set_tests_properties(functional_cuda_projects_${NAME} PROPERTIES
+        SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+        ENVIRONMENT "CUMETAL_BUILD_DIR=${CMAKE_BINARY_DIR};CUMETAL_PTX_BACKEND=cumetal-ir")
+    add_test(NAME functional_cuda_projects_${NAME}_native
+        COMMAND bash ${CMAKE_SOURCE_DIR}/tests/functional/run_cumetalc_link_executable.sh
+            $<TARGET_FILE:cumetalc>
+            ${CMAKE_CURRENT_SOURCE_DIR}/${NAME}/${NAME}.cu
+            ${CMAKE_CURRENT_BINARY_DIR}/${NAME}_native
+            "--expect-output=${EXPECTED}")
+    set_tests_properties(functional_cuda_projects_${NAME}_native PROPERTIES
+        SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+endfunction()
+
+# Shared-tile vectorization and row padding keep every element at its address.
+cumetal_add_two_path_fixture(shared_tiles "PASS: shared tile layout on Apple GPU")
+# Divisions and bit counts that Apple's GPU compiler gets wrong by itself.
+cumetal_add_two_path_fixture(constant_dividend "PASS: constant dividends on Apple GPU")
+cumetal_add_two_path_fixture(bit_counts "PASS: bit counts on Apple GPU")
+# A loop result must not overwrite the value the loop started from.
+cumetal_add_two_path_fixture(loop_exit_values "PASS: loop exit values on Apple GPU")
+# Texture handles are plain .u64 parameters, so the launch follows the kernel ABI.
+cumetal_add_two_path_fixture(texture_objects "PASS: texture object arguments on Apple GPU")
+
+# Random kernels compared with the same source on the CPU. A fixed, small seed
+# range keeps this deterministic; sweep more seeds by hand (docs/testing.md).
+if(CUMETAL_CUDA_PROJECTS_PYTHON3)
+    add_test(NAME functional_differential_fuzz
+        COMMAND ${CUMETAL_CUDA_PROJECTS_PYTHON3}
+            ${CMAKE_SOURCE_DIR}/tests/fuzz/cuda_diff_fuzz.py
+            --build-dir ${CMAKE_BINARY_DIR} --seeds 0:12 --paths native,typed,legacy)
+    set_tests_properties(functional_differential_fuzz PROPERTIES
+        SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 600)
+endif()
 
 add_test(NAME functional_cuda_projects_thrust_gpu_sort
     COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/run_strict_standalone_cu.sh

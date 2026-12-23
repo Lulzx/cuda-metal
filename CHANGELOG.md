@@ -6,6 +6,74 @@ All notable changes to CuMetal are documented here. Format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **Texture handles in PTX launches.** Kernels that mix `.ptr` parameters with
+  unqualified `.u64` texture handles bound the handles as bytes, so every PTX
+  texture read returned 0 (regression from #221). Launches now follow the
+  compiled kernel's argument list.
+- **Loop results overwriting live values (direct `.cu`).** When the code after a
+  loop was emitted more than once, a loop result could be stored into the
+  variable holding the loop's starting value.
+- **Launches with more than 64 KB of shared memory.** Apple GPUs return wrong
+  data, without an error, once a block's static plus dynamic threadgroup memory
+  passes 64 KB. Such launches now always use the kernel's device-memory spill
+  variant, and fail with `cudaErrorInvalidValue` when it has none.
+- **Loops with two exits around a barrier.** An inner loop's exit to the
+  enclosing loop's header could leave the enclosing loop instead of continuing
+  it. In block-level BF16 GEMMs only the first accumulator of each warp was
+  updated. More such loops now lower on the typed backend instead of falling
+  back to the legacy one.
+- **Static and dynamic shared memory together (legacy PTX).** The legacy backend
+  placed both at the same address. It now refuses the kernel.
+- **Several `extern __shared__` arrays in one kernel (typed backend).** They now
+  share one start address, as in CUDA, instead of being refused.
+- **`__float_to_tf32(NaN)`** returned -0 for some NaNs.
+- **Pointers in the first field of an object (direct `.cu`).** A helper that
+  loaded a pointer stored there by its caller treated it as device memory, even
+  when it pointed to a local variable. `cub::BlockScan` with
+  `cub::TilePrefixCallbackOp` returned wrong prefixes for every tile after the
+  first.
+- **Plain accesses beside `__threadfence()`.** Functions with a device-scope
+  fence now use device-coherent loads and stores, because Metal keeps ordinary
+  device accesses coherent only within a threadgroup.
+- **Byte reads of local arrays (typed PTX).** Turning a small local array into
+  scalars made `ld.local.b8`/`.b16` return the whole 32-bit element.
+- **Warp-aggregated atomics.** The dominator analysis could miss a divergent
+  guard around a loop, or never finish and hang kernel compilation.
+- **Shared-memory vectorization.** Coalescing and row padding could move
+  elements of some shared tiles to the wrong address.
+- **Unsigned constants.** `0x80000000` was emitted as a signed literal, so
+  `x > 0x80000000u` was always true and `0x80000000u % n` was signed. A 64-bit
+  `clz`, `popcount` or `ffs` of a constant used the 32-bit overload.
+- **Unsigned operations on constants.** `0xffffffffu >> n` was emitted as an
+  arithmetic shift, and comparisons of two constants were signed.
+- **Loops that need the dispatcher.** More control flow that cannot be expressed
+  as structured loops falls back to the dispatcher instead of being refused.
+- **Apple GPU compiler bugs.** Division of constants near 2^32, bit counts of
+  sign-extended 16-bit values, uninitialized dispatcher locals and `ffs` of
+  narrowed zeros are worked around. See `docs/known-gaps/compiler.md`.
+- **Typed PTX importer.** Added `bfe.s32`/`bfe.s64`; accepts narrow loads of
+  32-bit parameter slots, undefined scalar call arguments and unreachable exits.
+  The direct path accepts unreachable blocks left by constant switches.
+- **Metal toolchain discovery.** CMake rejects a cached toolchain id that no
+  longer runs and looks it up again.
+
+### Changed
+
+- The typed importer no longer copies per-block maps quadratically, which
+  shortens compilation of kernels with many blocks.
+- Dominators, loop queries and PTX register liveness are computed on bit rows or
+  cached. NVIDIA's `tf32TensorCoreGemm` kernel now lowers to MSL in about 2.5 s
+  in an optimized build; before, it had not finished after 120 s.
+- FP32 to BF16 conversion is branch-free, with the same result for every input.
+
+### Added
+
+- `functional_differential_fuzz` compares random kernels with the CPU on all
+  three compiler paths. New GPU fixtures cover shared tiles, constant dividends,
+  bit counts, texture objects and loop exit values.
+
 ## [0.9.3] - 2026-12-11
 
 ### Fixed

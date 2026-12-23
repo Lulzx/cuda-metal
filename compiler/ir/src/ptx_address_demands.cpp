@@ -71,7 +71,7 @@ bool AddressDemandCollector::demand(ValueId value) {
 
 bool AddressDemandCollector::observe_memory(
     const Instruction& instruction, const std::vector<ValueId>& values,
-    const std::unordered_map<std::string, ValueId>& environment,
+    const BlockEnvironment& environment,
     std::size_t address_index, bool is_load) {
     // The SSA solver already classified this memory instruction. Its result
     // lookup, destination decoding and environment writes are also shared.
@@ -82,8 +82,7 @@ bool AddressDemandCollector::observe_memory(
         if (name.empty()) return true;
         if (!charge(1, "source environment lookup")) return false;
         ++source_lookups_;
-        if (const auto found = environment.find(name); found != environment.end())
-            value = found->second;
+        value = environment.find(name);
         return true;
     };
     if (address_index < instruction.operands.size()) {

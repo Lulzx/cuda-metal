@@ -75,6 +75,8 @@ struct RegistrationCacheMetadata {
     // A double libdevice call runs in binary32; kept so warm cache hits warn too.
     bool fp64_libdevice_via_f32 = false;
     bool wide48_hypot = false;
+    // Parameter bindings of the compiled kernel (LowerToMetalResult).
+    std::vector<bool> argument_is_buffer;
     // Integrity digest of the cached artifact itself (size + FNV-1a of
     // its bytes), so a torn .metal/.metallib entry is detected on the
     // next hit instead of failing every launch until deleted by hand.
@@ -368,6 +370,7 @@ bool write_registration_metadata(const std::filesystem::path& artifact_path,
     if (metadata.uses_device_launch_queue) flags |= 2u;
     if (metadata.fp64_libdevice_via_f32) flags |= 4u;
     if (metadata.wide48_hypot) flags |= 8u;
+    if (!metadata.argument_is_buffer.empty()) flags |= 16u;
     append_u32_le(&bytes, flags);
     append_u32_le(&bytes, static_cast<std::uint32_t>(metadata.printf_formats.size()));
     for (const std::string& format : metadata.printf_formats) {
@@ -377,6 +380,10 @@ bool write_registration_metadata(const std::filesystem::path& artifact_path,
         }
         append_u32_le(&bytes, static_cast<std::uint32_t>(format.size()));
         bytes.insert(bytes.end(), format.begin(), format.end());
+    }
+    if (!metadata.argument_is_buffer.empty()) {
+        append_u32_le(&bytes, static_cast<std::uint32_t>(metadata.argument_is_buffer.size()));
+        for (const bool is_buffer : metadata.argument_is_buffer) bytes.push_back(is_buffer ? 1 : 0);
     }
     append_u64_le(&bytes, static_cast<std::uint64_t>(artifact_bytes.size()));
     append_u64_le(&bytes, artifact_fnv1a);
@@ -416,7 +423,7 @@ bool read_registration_metadata(const std::filesystem::path& artifact_path,
     std::uint32_t count = 0;
     if (!consume_u32_le(bytes, &offset, &flags) ||
         !consume_u32_le(bytes, &offset, &count) ||
-        (flags & ~15u) != 0 || count > kMaxRegistrationPrintfFormats) {
+        (flags & ~31u) != 0 || count > kMaxRegistrationPrintfFormats) {
         return false;
     }
 
@@ -435,6 +442,18 @@ bool read_registration_metadata(const std::filesystem::path& artifact_path,
         parsed.printf_formats.emplace_back(
             reinterpret_cast<const char*>(bytes.data() + offset), size);
         offset += size;
+    }
+    if ((flags & 16u) != 0) {
+        std::uint32_t arguments = 0;
+        if (!consume_u32_le(bytes, &offset, &arguments) || arguments == 0 ||
+            arguments > bytes.size() - offset) {
+            return false;
+        }
+        for (std::uint32_t i = 0; i < arguments; ++i) {
+            const std::uint8_t kind = bytes[offset++];
+            if (kind > 1) return false;
+            parsed.argument_is_buffer.push_back(kind == 1);
+        }
     }
     if (offset != bytes.size()) {
         // Trailing artifact digest (size + FNV-1a). Entries written before
@@ -515,6 +534,7 @@ struct RegistrationModule {
     std::optional<std::uint64_t> jit_cache_prefix_hash;
     std::unordered_map<std::string, std::string> emitted_kernel_metallibs;
     std::unordered_map<std::string, std::vector<std::string>> emitted_kernel_printf_formats;
+    std::unordered_map<std::string, std::vector<bool>> emitted_kernel_argument_is_buffer;
     std::unordered_map<std::string, bool> emitted_kernel_uses_device_heap;
     std::unordered_map<std::string, bool> emitted_kernel_uses_device_launch_queue;
     std::unordered_map<std::string, std::size_t> emitted_kernel_static_shared_bytes;
@@ -1089,7 +1109,8 @@ bool emit_ptx_entry_to_temp_metallib(const std::string& module_ptx_source,
                                      bool* out_uses_device_heap = nullptr,
                                      bool* out_uses_device_launch_queue = nullptr,
                                      bool* out_is_persistent = nullptr,
-                                     std::string* out_provenance = nullptr) {
+                                     std::string* out_provenance = nullptr,
+                                     std::vector<bool>* out_argument_is_buffer = nullptr) {
     if (module_ptx_source.empty() || kernel_name.empty() || out_path == nullptr) {
         REG_DEBUG("emit_ptx_entry_to_temp_metallib: invalid argument (ptx=%zu, kernel=%s)",
                   module_ptx_source.size(), kernel_name.c_str());
@@ -1142,6 +1163,9 @@ bool emit_ptx_entry_to_temp_metallib(const std::string& module_ptx_source,
         }
         if (out_printf_formats != nullptr) {
             *out_printf_formats = metadata.printf_formats;
+        }
+        if (out_argument_is_buffer != nullptr) {
+            *out_argument_is_buffer = metadata.argument_is_buffer;
         }
         if (out_uses_device_heap != nullptr) {
             *out_uses_device_heap = metadata.uses_device_heap;
@@ -1288,6 +1312,7 @@ bool emit_ptx_entry_to_temp_metallib(const std::string& module_ptx_source,
         .uses_device_heap = lowered_metal.uses_device_heap,
     };
     metadata.fp64_libdevice_via_f32 = lowered_metal.fp64_libdevice_via_f32;
+    metadata.argument_is_buffer = lowered_metal.argument_is_buffer;
     // Libdevice signatures can encode doubles as .b64, so use typed metadata.
     metadata.wide48_hypot =
         lowered_metal.metal_source.find(
@@ -1599,7 +1624,8 @@ std::string resolve_metallib_path_for_kernel(void* module_handle,
                                               bool* out_uses_device_heap,
                                               bool* out_uses_device_launch_queue,
                                               std::size_t* out_static_shared_bytes,
-                                              std::string* out_provenance = nullptr) {
+                                              std::string* out_provenance = nullptr,
+                                              std::vector<bool>* out_argument_is_buffer = nullptr) {
     if (module_handle == nullptr || kernel_name.empty()) {
         return fallback_metallib_path_from_env();
     }
@@ -1628,6 +1654,12 @@ std::string resolve_metallib_path_for_kernel(void* module_handle,
         if (cached != module.emitted_kernel_metallibs.end()) {
             REG_DEBUG("resolve_metallib '%s': in-process cache hit '%s'",
                       kernel_name.c_str(), cached->second.c_str());
+            if (out_argument_is_buffer != nullptr) {
+                const auto args_it = module.emitted_kernel_argument_is_buffer.find(kernel_name);
+                if (args_it != module.emitted_kernel_argument_is_buffer.end()) {
+                    *out_argument_is_buffer = args_it->second;
+                }
+            }
             if (out_printf_formats != nullptr) {
                 const auto pf_it = module.emitted_kernel_printf_formats.find(kernel_name);
                 if (pf_it != module.emitted_kernel_printf_formats.end()) {
@@ -1692,12 +1724,14 @@ std::string resolve_metallib_path_for_kernel(void* module_handle,
     bool local_uses_device_launch_queue = false;
     bool is_persistent = false;
     std::string local_provenance;
+    std::vector<bool> local_argument_is_buffer;
     if (!emit_ptx_entry_to_temp_metallib(*ptx_source, kernel_name, cache_prefix_hash,
                                          &emitted_path,
                                          &local_printf_formats, &local_uses_device_heap,
                                          &local_uses_device_launch_queue,
                                          &is_persistent,
-                                         &local_provenance)) {
+                                         &local_provenance,
+                                         &local_argument_is_buffer)) {
         REG_DEBUG("resolve_metallib '%s': JIT compile failed, using env fallback",
                   kernel_name.c_str());
         return allow_environment_fallback ? fallback_metallib_path_from_env()
@@ -1723,6 +1757,12 @@ std::string resolve_metallib_path_for_kernel(void* module_handle,
     const auto inserted = module.emitted_kernel_metallibs.emplace(kernel_name, emitted_path);
     if (!inserted.second) {
         if (!is_persistent) remove_path_if_exists(emitted_path);
+        if (out_argument_is_buffer != nullptr) {
+            const auto args_it = module.emitted_kernel_argument_is_buffer.find(kernel_name);
+            if (args_it != module.emitted_kernel_argument_is_buffer.end()) {
+                *out_argument_is_buffer = args_it->second;
+            }
+        }
         if (out_printf_formats != nullptr) {
             const auto pf_it = module.emitted_kernel_printf_formats.find(kernel_name);
             if (pf_it != module.emitted_kernel_printf_formats.end()) {
@@ -1765,6 +1805,10 @@ std::string resolve_metallib_path_for_kernel(void* module_handle,
         kernel_name, local_uses_device_launch_queue);
     module.emitted_kernel_static_shared_bytes.emplace(kernel_name, static_shared);
     module.emitted_kernel_provenance.emplace(kernel_name, local_provenance);
+    module.emitted_kernel_argument_is_buffer.emplace(kernel_name, local_argument_is_buffer);
+    if (out_argument_is_buffer != nullptr) {
+        *out_argument_is_buffer = std::move(local_argument_is_buffer);
+    }
     if (out_provenance != nullptr) {
         *out_provenance = local_provenance;
     }
@@ -1987,12 +2031,14 @@ bool lookup_registered_kernel(const void* host_function, RegisteredKernel* out) 
         bool uses_device_launch_queue = false;
         std::size_t static_shared_bytes = 0;
         std::string provenance;
+        std::vector<bool> argument_is_buffer;
         std::string metallib_path =
             resolve_metallib_path_for_kernel(record.module_handle, record.kernel_name,
                                              &printf_formats, &uses_device_heap,
                                              &uses_device_launch_queue,
                                              &static_shared_bytes,
-                                             &provenance);
+                                             &provenance,
+                                             &argument_is_buffer);
 
         RegistrationState& s = state();
         std::lock_guard<std::mutex> lock(s.mutex);
@@ -2011,6 +2057,18 @@ bool lookup_registered_kernel(const void* host_function, RegisteredKernel* out) 
                 found->second.static_shared_bytes = static_shared_bytes;
             }
             found->second.provenance = std::move(provenance);
+            // Marshal arguments the way the compiled kernel binds them. The
+            // declaration scan can only guess at an unqualified 64-bit
+            // parameter: a texture object handle looks exactly like a hash.
+            auto& arg_info = found->second.arg_info;
+            if (found->second.arg_info_resolved &&
+                arg_info.size() == argument_is_buffer.size()) {
+                for (std::size_t i = 0; i < arg_info.size(); ++i) {
+                    if (arg_info[i].size_bytes != sizeof(void*)) continue;
+                    arg_info[i].kind = argument_is_buffer[i] ? CUMETAL_ARG_BUFFER
+                                                             : CUMETAL_ARG_BYTES;
+                }
+            }
         }
         record = found->second;
     }

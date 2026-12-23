@@ -37,6 +37,7 @@
 #include <llvm/TargetParser/Triple.h>
 #include <llvm/Transforms/Scalar/LoopUnrollPass.h>
 #include <llvm/Transforms/Scalar/SimplifyCFG.h>
+#include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/LCSSA.h>
 #include <llvm/Transforms/Utils/LoopSimplify.h>
 #include <llvm/Transforms/Utils/LoopUtils.h>
@@ -4073,6 +4074,12 @@ NvvmImportResult parse_module(std::unique_ptr<llvm::MemoryBuffer> buffer,
     // loop unroller turns only provably bounded loops into the scalar register
     // shuffles the CUDA source denotes. Dynamic loops remain loops.
     copy_written_byval_kernel_arguments(*module);
+
+    // Folding a constant switch leaves blocks that nothing branches to. LLVM
+    // does not apply dominance there, CuMetal's verifier does.
+    for (llvm::Function& function : *module) {
+        if (!function.isDeclaration()) llvm::EliminateUnreachableBlocks(function);
+    }
 
     llvm::LoopAnalysisManager loop_analyses;
     llvm::FunctionAnalysisManager function_analyses;

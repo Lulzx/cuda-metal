@@ -105,6 +105,34 @@ NVVM/legacy translation, precompiled-library loads, cache hits, and lock waits
 remain untraced. Timings do not resolve compiler memory/scalability limits or
 prove downstream kernel correctness.
 
+## Apple GPU compiler bugs worked around
+
+Each was reproduced in plain MSL, without CuMetal. The first two were found on
+macOS 27.2 with Xcode 27.3; other versions have not been checked.
+
+- `uint` division and remainder return wrong results when the dividend folds to
+  a constant in `[0xffffff80, 0xffffffff]`, including 64-bit divisions the
+  compiler narrows. CuMetal divides half the dividend and corrects the result.
+  Only dividends that can fold are affected, so ordinary divisions are direct.
+- `clz` and `popcount` treat a 16-bit value sign-extended to 32 bits as if it
+  were zero-extended. CuMetal counts each half-word separately, except when a
+  full-width device load feeds the count.
+- A local without an initializer that one `switch` case writes and a later case
+  reads can fold to zero. CFG-dispatcher locals are now initialized.
+- `x == 0 ? 0 : ctz(x) + 1` can be nonzero for a zero narrowed from a product.
+  `ffs` is emitted as `32 - clz(x & -x)`. A program that writes this expression
+  itself is not protected.
+
+Wrong results remain in rare random kernels. Of fuzz seeds 140-259, five still
+fail: 199, 228 and 250 on the direct path, 216 on legacy PTX, and 212, which
+typed PTX refuses (an unlabelled `exit` in a function that returns a value). For
+the three direct-path seeds the generated MSL gives the right answer when
+compiled for the CPU, so the fault is in Apple's compiler; no smaller pattern to
+avoid has been found. Seed 216 has not been analyzed.
+
+`tests/cuda_projects/constant_dividend` and `bit_counts` cover the first two,
+`functional_differential_fuzz` all four.
+
 ## Typed CuMetal IR migration
 
 With CUDA Clang 21-23, the reviewed production-metallib matrix is:
@@ -112,8 +140,8 @@ With CUDA Clang 21-23, the reviewed production-metallib matrix is:
 <!-- cw:table known_gaps_compiler.backend_matrix -->
 | Frontend | Legacy | Typed CuMetal IR |
 | --- | ---: | ---: |
-| direct `.cu` | 0/58 | **58/58** |
-| PTX / `--cuda-device` | **50/58** | **57/58** |
+| direct `.cu` | 0/63 | **63/63** |
+| PTX / `--cuda-device` | **55/63** | **62/63** |
 
 The manifest is `tests/cuda_projects/backend_matrix_manifest.txt`; the CTest
 gate is `conformance_compiler_backend_matrix`. Counts are compilation evidence,
@@ -130,7 +158,8 @@ Remaining typed-path blockers include combinations of:
   dispatcher cannot carry barriers`, because the per-lane dispatcher let a
   Kokkos reduction compute wrong LAMMPS wall forces;
 - compound shared-memory layouts beyond the proven static arrays and single
-  runtime-sized `extern __shared__` binding;
+  runtime-sized `extern __shared__` binding (several such arrays share it and
+  start at the same address, as in CUDA);
 - generic pointer provenance: the legalizer is total for well-formed CUDA
   (unreachable helpers are pruned, a pointer with no in-module producer
   defaults to device memory, helpers are cloned per address space, and a
@@ -212,7 +241,7 @@ by the fallback, not blocking the typed default):
 | device `malloc`/`free` | typed PTX channel landed (hidden heap buffer, free-list/bump allocator in MSL; `functional_ptx_device_heap`) | `functional_device_heap` |
 | device vtables / indirect calls | closed for read-only tables: u64 function tables are embedded as token constants and `call %reg, ..., prototype_N` dispatches on the stable name token through a synthesized switch, with hidden arguments forwarded; mutable tables and candidate sets needing per-candidate specializations beyond the proven set remain refused | `functional_typed_device_heap` |
 | device-side kernel launch queue | closed: typed channel mirrors the heap design (hidden queue buffer + capacity, `cm_device_param_buffer`/`cm_device_launch` record writers, stable name tokens, runtime drain); device `cudaMemcpyAsync` writes kind-1 records through `cm_device_memcpy_async` on the same queue | `functional_typed_device_launch_queue`, `functional_device_launch_queue` (legacy AOT) |
-| tf32 WMMA helper `__cumetal_wmma_f32_mma_8x8` | closed: typed backend lowers both WMMA markers to `simdgroup_matrix` (unit-tested; GPU numeric gate still needs the Metal toolchain) | `functional_wmma_numeric` |
+| tf32 WMMA helper `__cumetal_wmma_f32_mma_8x8` | closed: typed backend lowers both WMMA markers to `simdgroup_matrix` (unit-tested; numeric gate on the GPU) | `functional_wmma_numeric` |
 | pointer loaded from a local pointer array by an unrolled cursor loop | closed: widened cursor offsets are bounded to the depot extent and mutually dependent table loads are proven by a provisional round discharged on concrete device pointer types; enrolled for typed PTX | `functional_cuda_projects_reserved_bindings`, typed-PTX corpus |
 | string literal passed directly as a `vprintf` argument | closed: the fixture now uses the real clang PTX shape (global format string, local argument packing), which the typed printf path lowers; verified strict with `CUMETAL_PTX_BACKEND=cumetal-ir` | `functional_runtime_registration_{printf,metadata_cache}` |
 | `ret`-only PTX body served by a name-matched workload template | closed: the fixture is now real PTX generated from `tests/functional/reference/rope_neox.cu` (entries renamed to the GGML template symbols); the test binary passes strict with `CUMETAL_PTX_BACKEND=cumetal-ir` — the legacy template is no longer on this gate's path | `functional_runtime_rope_neox` |
@@ -450,6 +479,11 @@ regression checks every old value from 16,384 adds and 4,096 CAS increments,
 including nonzero high bits and a carry across the low 32-bit word. Existing
 binary64-add and look-back tests cover FP64 modes and scoped descriptors.
 This is device-side synchronization, not a CPU/GPU system-atomic guarantee.
+
+Plain loads and stores get the same qualifier in any function that contains a
+device-scope fence (`__threadfence()`, `membar.gl`). The rule is per function: a
+block that polls a flag in one function and reads the payload in another that
+has no fence still uses ordinary accesses.
 
 ## Scoped global loads and stores
 

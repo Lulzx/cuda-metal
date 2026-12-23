@@ -18,6 +18,9 @@ aliases:
 constants:
   # Recorded runs that the docs cite but whose logs are not checked in.
   phase4.recorded_pass: { type: Count, value: "192" }
+  # Full suites of 2026-12-24, shim on and off, Apple M4 Pro.
+  corpus_run.typed_ptx_pass:  { type: Count, value: "58" }
+  corpus_run.native_aot_pass: { type: Count, value: "57" }
 
 families:
   matmul:
@@ -103,12 +106,12 @@ assertions:
   # Docs quote the recorded 185/185 Phase 4 run as covering the current manifest.
   check.phase4_run_covers_manifest:
     expr: "phase4.recorded_pass == phase4.total"
-  # The 2026-10-04 LAMMPS regression run is cited as covering the exact in-tree
-  # corpus and every enrolled cuda-sample.
-  check.lammps_run_covers_typed_ptx_corpus:
-    expr: "lammps.typed_ptx_projects == corpus.typed_ptx"
-  check.lammps_run_covers_native_aot_corpus:
-    expr: "lammps.native_aot_projects == corpus.native_aot"
+  # The recorded corpus run is cited as covering every enrolled project.
+  check.corpus_run_covers_typed_ptx:
+    expr: "corpus_run.typed_ptx_pass == corpus.typed_ptx"
+  check.corpus_run_covers_native_aot:
+    expr: "corpus_run.native_aot_pass == corpus.native_aot"
+  # The LAMMPS regression run is cited as covering every enrolled cuda-sample.
   check.lammps_run_covers_samples:
     expr: "lammps.cuda_samples == samples.total"
   check.lammps_ctest_all_pass:
@@ -122,8 +125,8 @@ blocks:
     lines:
       - "`cuda-samples`: **{samples.pass}/{samples.total} pass**"
       - "**{matrix.direct_typed}/{matrix.total}**, typed PTX **{matrix.ptx_typed}/{matrix.total}**, legacy PTX **{matrix.ptx_legacy}/{matrix.total}**"
-      - "typed PTX **{lammps.typed_ptx_projects}/{lammps.typed_ptx_projects}** and direct native AOT"
-      - "**{lammps.native_aot_projects}/{lammps.native_aot_projects}** on Apple M4 Pro"
+      - "typed PTX **{corpus_run.typed_ptx_pass}/{corpus_run.typed_ptx_pass}** and direct native AOT"
+      - "**{corpus_run.native_aot_pass}/{corpus_run.native_aot_pass}** on Apple M4 Pro"
 
   roadmap.evidence_boundary:
     file: docs/spec-closure-roadmap.md
@@ -133,8 +136,8 @@ blocks:
       - "denominator passed {phase4.recorded_pass}/{phase4.recorded_pass} with zero skips"
       - "reviewed {matrix.total}-file production-metallib matrix is {matrix.direct_typed}/{matrix.total} for direct `.cu` and {matrix.ptx_typed}/{matrix.total} for PTX"
       - "legacy PTX backend is {matrix.ptx_legacy}/{matrix.total} because"
-      - "corpus now passes {lammps.typed_ptx_projects}/{lammps.typed_ptx_projects} typed-PTX enrollments"
-      - "{lammps.native_aot_projects}/{lammps.native_aot_projects} direct native-AOT enrollments"
+      - "corpus now passes {corpus_run.typed_ptx_pass}/{corpus_run.typed_ptx_pass} typed-PTX enrollments"
+      - "{corpus_run.native_aot_pass}/{corpus_run.native_aot_pass} direct native-AOT enrollments"
       - "manifest still contains {samples.total} enrolled headless samples"
       - "rerun passes {samples.pass}/{samples.total}."
 

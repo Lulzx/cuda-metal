@@ -20,16 +20,16 @@ compatibility claim. Implemented surfaces and detailed limitations remain in
   not substitute for a recurring verification mechanism or a commissioned GPU
   lane. GitHub Actions workflows are intentionally absent.
 - The typed shared-IR migration gate is not closed. With CUDA Clang 21-23, the
-  reviewed 58-file production-metallib matrix is 58/58 for direct `.cu` and 57/58 for PTX
-  through `cumetal-ir`, while the legacy PTX backend is 50/58 because it rejects
+  reviewed 63-file production-metallib matrix is 63/63 for direct `.cu` and 62/63 for PTX
+  through `cumetal-ir`, while the legacy PTX backend is 55/63 because it rejects
   the flat and nested aggregate calls, descriptor copies, FP64 device calls,
   FP64 comparisons, and FP64 reciprocals.
   The authoritative reviewed manifest and gates are
   `tests/cuda_projects/backend_matrix_manifest.txt` and
   `conformance_compiler_backend_matrix{,_versions}`. The matrix is compile
   evidence only; promotion still requires numerical GPU tests.
-- The exact in-tree corpus now passes 51/51 typed-PTX enrollments and
-  49/49 direct native-AOT enrollments on Apple M4 Pro (2026-11-08) with workload
+- The exact in-tree corpus now passes 58/58 typed-PTX enrollments and
+  57/57 direct native-AOT enrollments on Apple M4 Pro (2026-12-24) with workload
   specializations disabled. Native ABI v3 carries kernel, symbol, and device
   `printf` metadata and performs no first-launch PTX JIT. This closes the
   reviewed numerical corpus, not the residual language combinations in P1.

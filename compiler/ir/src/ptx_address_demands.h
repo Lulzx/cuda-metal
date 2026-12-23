@@ -61,7 +61,7 @@ public:
     explicit AddressDemandCollector(AddressDemandLimits limits = {}) : limits_(limits) {}
 
     [[nodiscard]] bool observe_memory(const Instruction& instruction, const std::vector<ValueId>& results,
-                                      const std::unordered_map<std::string, ValueId>& environment,
+                                      const BlockEnvironment& environment,
                                       std::size_t address_index, bool is_load);
     [[nodiscard]] const std::string& reason() const { return result_.reason; }
     // Reuse an index the SSA solver has already built and validated. Return

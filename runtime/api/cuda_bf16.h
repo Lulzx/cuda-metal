@@ -32,7 +32,14 @@
 #endif
 
 static __host__ __device__ __forceinline__ uint16_t __cumetal_float_to_bf16_bits(float f) {
-    return cumetal_float16::from_float<8, 7>(f);
+    // Same result as cumetal_float16::from_float<8, 7> for every input. BF16 is
+    // the top half of FP32, so rounding to even is one add; the general
+    // conversion's branches dominate unrolled tensor-core kernels.
+    uint32_t bits;
+    __builtin_memcpy(&bits, &f, sizeof(bits));
+    const uint32_t rounded = (bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16;
+    const uint32_t nan = 0x7fc0u | ((bits >> 16) & 0x8000u);
+    return static_cast<uint16_t>((bits & 0x7fffffffu) > 0x7f800000u ? nan : rounded);
 }
 
 static __host__ __device__ __forceinline__ float __cumetal_bf16_bits_to_float(uint16_t bits16) {

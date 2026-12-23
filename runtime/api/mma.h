@@ -469,6 +469,7 @@ __device__ __forceinline__ void store_matrix_sync(
 }
 
 __device__ __forceinline__ float __float_to_tf32(float value) {
+    if (value != value) return value;  // the carry below would turn NaN into -0
     union { float f; unsigned int u; } bits{value};
     const unsigned int lsb = (bits.u >> 13) & 1u;
     bits.u += 0x0fffu + lsb;

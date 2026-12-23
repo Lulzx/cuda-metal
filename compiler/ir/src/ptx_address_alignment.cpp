@@ -109,7 +109,7 @@ AddressAlignmentResult legalize_aligned_local_address_ors(
     for (std::size_t b = 0; b < blocks.size(); ++b) {
         if (!consume(incoming[b].size() + 1))
             return exhausted;
-        auto environment = incoming[b];
+        BlockEnvironment environment(incoming[b]);
         for (const auto* instruction : blocks[b].instructions) {
             if (!consume())
                 return exhausted;
@@ -133,7 +133,7 @@ AddressAlignmentResult legalize_aligned_local_address_ors(
                         if (text != reg)
                             return {};
                         const auto source = environment.find(reg);
-                        return source == environment.end() ? Input{} : Input{source->second, {}};
+                        return source ? Input{*source, {}} : Input{};
                     }
                     if (const auto literal = integer(text))
                         return {{}, {Fact::scalar, 64, *literal}};
@@ -192,7 +192,7 @@ AddressAlignmentResult legalize_aligned_local_address_ors(
             }
             // Capture every source above before replacing any in-place result.
             for (std::size_t lane = 0; lane < destinations.size() && lane < found->second.size(); ++lane)
-                environment[destinations[lane]] = found->second[lane];
+                environment.define(destinations[lane], found->second[lane]);
         }
         for (const auto& [name, value] : arguments[b]) {
             if (!consume() || nodes.size() >= limits.max_values)
