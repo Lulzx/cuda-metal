@@ -2,6 +2,8 @@
 
 [Documentation index](../README.md)
 
+- [v0.9.5](v0.9.5.md) — wrong integer divisions, empty copies, and the two
+  dynamic-parallelism samples
 - [v0.9.4](v0.9.4.md) — fixes for kernels that returned wrong data without an
   error, a differential fuzzer, and faster lowering of large kernels
 - [v0.9.3](v0.9.3.md) — AMReX 25.09 CUB look-back scan, operators/iterators,
