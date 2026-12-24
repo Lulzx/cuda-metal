@@ -34,21 +34,14 @@ read -r sample_pass sample_waive sample_total < <(
 )
 sample_nonpassing=$((sample_total - sample_pass - sample_waive))
 
-# Every enrolled sample passes except the documented known failures below;
-# any other nonpassing entry, or a waiver, fails this check.
-known_nonpassing=(
-    "3_CUDA_Features/cdpAdvancedQuicksort"
-    "3_CUDA_Features/cdpQuadtree"
-)
+# Every enrolled sample passes except the documented one below, without waivers.
+known_nonpassing="6_Performance/UnifiedMemoryPerf"
 actual_nonpassing="$(awk 'NF >= 2 && $1 !~ /^#/ && $1 != "pass" {print $2}' "${sample_manifest}" | sort)"
-expected_nonpassing="$(printf '%s\n' "${known_nonpassing[@]}" | sort)"
-[[ "${actual_nonpassing}" == "${expected_nonpassing}" ]] ||
-    fail "nonpassing samples differ from the documented known failures: ${actual_nonpassing//$'\n'/, }"
+[[ "${actual_nonpassing}" == "${known_nonpassing}" ]] ||
+    fail "nonpassing samples differ from the documented one: ${actual_nonpassing//$'\n'/, }"
+expect_fragment docs/known-gaps/verification.md "\`${known_nonpassing##*/}\`"
 [[ "${sample_waive}" -eq 0 ]] ||
     fail "current roadmap requires zero sample waivers"
-for sample in "${known_nonpassing[@]}"; do
-    expect_fragment docs/known-gaps/verification.md "\`${sample##*/}\`"
-done
 
 # README stays a concise entry point; detailed evidence lives in linked pages.
 expect_fragment README.md "[verified results](docs/verified-results.md)"

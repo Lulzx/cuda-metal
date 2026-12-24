@@ -20,8 +20,8 @@ the parent project.
 - **VF64-metal:** the pinned integration script passes `fast48`, `wide48`, and
   `ieee64` on the recorded Apple M4 Pro system. The linked CuMetal support shader
   is checked by exact pin and blob identity.
-- **NVIDIA cuda-samples:** all 83 enrolled headless samples pass the current
-  manifest. Samples outside that enrollment are unclassified.
+- **NVIDIA cuda-samples:** 82 of 83 enrolled headless samples pass;
+  `UnifiedMemoryPerf` may hang. Samples outside that enrollment are unclassified.
 - **GROMACS:** the unmodified 2025.4 CUDA path has the recorded deterministic
   CPU-comparison and Apple-GPU provenance gate. A separate same-commit
   comparison against native Metal MR !6137 at

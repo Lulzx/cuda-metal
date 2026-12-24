@@ -21,6 +21,43 @@
 namespace cumetal::ptx {
 namespace {
 
+// Exact unsigned 32-bit quotient without the native operator, which Apple's GPU
+// compiler miscompiles when the dividend folds to a constant late (see
+// compiler/metal/src/metal_compiler_guards.h). The reciprocal estimate starts
+// from 4294966784.0f, two ulp below 2^32, so it never exceeds 2^32 / d; one
+// Newton step leaves the quotient at most two short, and both corrections are
+// applied. Inlined into a large kernel, this body can crash Apple's back end.
+constexpr std::string_view kExactUdiv32 = R"ir(define internal i32 @cm_udiv32(i32 %n, i32 %d) noinline nounwind {
+entry:
+  %divisor = uitofp i32 %d to float
+  %estimate = fdiv float 0x41EFFFFFC0000000, %divisor
+  %e = fptoui float %estimate to i32
+  %negated = sub i32 0, %d
+  %error = mul i32 %negated, %e
+  %error.wide = zext i32 %error to i64
+  %e.wide = zext i32 %e to i64
+  %step.wide = mul i64 %error.wide, %e.wide
+  %step.high = lshr i64 %step.wide, 32
+  %step = trunc i64 %step.high to i32
+  %z = add i32 %e, %step
+  %n.wide = zext i32 %n to i64
+  %z.wide = zext i32 %z to i64
+  %q.wide = mul i64 %n.wide, %z.wide
+  %q.high = lshr i64 %q.wide, 32
+  %q = trunc i64 %q.high to i32
+  %product = mul i32 %q, %d
+  %r = sub i32 %n, %product
+  %once = icmp uge i32 %r, %d
+  %r.next = sub i32 %r, %d
+  %twice = icmp uge i32 %r.next, %d
+  %more = select i1 %twice, i32 2, i32 1
+  %correction = select i1 %once, i32 %more, i32 0
+  %quotient = add i32 %q, %correction
+  ret i32 %quotient
+}
+
+)ir";
+
 struct ParamInfo {
     std::string ptx_type;
     std::string llvm_type;
@@ -1361,6 +1398,7 @@ class GenericLlvmEmitter {
 
     std::unordered_map<std::string, RegSlot> reg_slots_;
     std::unordered_map<std::string, PointerAs> reg_pointer_as_;
+    std::optional<std::unordered_map<std::string, std::optional<PointerAs>>> definition_spaces_;
     std::unordered_map<std::string, SharedPointerOrigin> reg_shared_origin_;
     // Preserve the pointee address space when PTX spills generic pointers into
     // a `.local` depot and reloads one through a computed index.
@@ -3355,6 +3393,82 @@ class GenericLlvmEmitter {
         return emit_store_reg_bits(os, dst, dst_bits, *iv, src_bits);
     }
 
+    // The address space a register's pointer names. reg_pointer_as_ fills in
+    // text order, but a block may be placed before the one that defines its
+    // address; such a register is resolved from its definitions, which must
+    // all agree. Guessing device memory instead reads another address space at
+    // a private offset.
+    std::optional<PointerAs> pointer_space_of(const std::string& name) {
+        if (const auto known = reg_pointer_as_.find(name); known != reg_pointer_as_.end())
+            return known->second;
+        if (!definition_spaces_) definition_spaces_ = solve_definition_spaces();
+        const auto found = definition_spaces_->find(name);
+        return found == definition_spaces_->end() ? std::nullopt : found->second;
+    }
+
+    // Register -> the space every definition agrees on, or nullopt when one is
+    // not a tracked pointer. Absent registers were never reached.
+    using DefinitionSpaces = std::unordered_map<std::string, std::optional<PointerAs>>;
+    DefinitionSpaces solve_definition_spaces() const {
+        DefinitionSpaces spaces;
+        const std::optional<PointerAs> unknown;
+        // Empty while the source itself is still unresolved.
+        using Source = std::optional<std::optional<PointerAs>>;
+        const auto source = [&](const std::string& operand) -> Source {
+            if (const auto parameter = param_pointer_as_by_raw_.find(operand);
+                parameter != param_pointer_as_by_raw_.end())
+                return Source(parameter->second);
+            if (starts_with(operand, "__local_depot")) return Source(PointerAs::kLocal);
+            if (shared_symbols_ != nullptr && shared_symbols_->contains(operand))
+                return Source(PointerAs::kShared);
+            if (global_symbols_ != nullptr && global_symbols_->contains(operand))
+                return Source(PointerAs::kGlobal);
+            if (const_symbols_ != nullptr && const_symbols_->contains(operand))
+                return Source(PointerAs::kParam);
+            if (!is_register_name(operand)) return Source(unknown);
+            const auto found = spaces.find(operand);
+            return found == spaces.end() ? Source() : Source(found->second);
+        };
+        for (bool changed = true; changed;) {
+            changed = false;
+            for (const auto& instr : entry_.instructions) {
+                if (instr.operands.size() < 2 || !is_register_name(instr.operands[0])) continue;
+                const std::string root = opcode_root(instr.opcode);
+                if (root == "st" || root == "bra" || root == "call") continue;
+                Source space(unknown);
+                if (root == "cvta") {
+                    const auto names = [&](const char* text) {
+                        return instr.opcode.find(text) != std::string::npos;
+                    };
+                    if (names(".local")) space = Source(PointerAs::kLocal);
+                    else if (names(".shared")) space = Source(PointerAs::kShared);
+                    else if (names(".global")) space = Source(PointerAs::kGlobal);
+                } else if (instr.opcode.rfind("ld.param", 0) == 0) {
+                    space = source(parse_memory_operand(instr.operands[1]).base);
+                } else if (root == "mov" || root == "sub") {
+                    space = source(instr.operands[1]);
+                } else if (root == "add" && instr.operands.size() > 2) {
+                    space = source(instr.operands[1]);
+                    if (space && !*space) space = source(instr.operands[2]);
+                } else if (root == "selp" && instr.operands.size() > 2) {
+                    space = source(instr.operands[1]);
+                    const Source other = source(instr.operands[2]);
+                    if (!space) space = other;
+                    else if (other && *other != *space) space = Source(unknown);
+                }
+                if (!space) continue;
+                const auto [known, inserted] = spaces.emplace(instr.operands[0], *space);
+                if (inserted) {
+                    changed = true;
+                } else if (known->second && known->second != *space) {
+                    known->second.reset();
+                    changed = true;
+                }
+            }
+        }
+        return spaces;
+    }
+
     bool emit_cvta_instruction(std::ostringstream& os, const cumetal::ptx::EntryFunction::Instruction& instr) {
         if (instr.operands.size() < 2 || !is_register_name(instr.operands[0])) {
             return fail(instr, "cvta requires dest register and src");
@@ -3389,10 +3503,13 @@ class GenericLlvmEmitter {
         return emit_store_reg_bits(os, dst, 64, *src_v, 64);
     }
 
-    // Apple's GPU compiler miscompiles an unsigned 32-bit division whose dividend
-    // folds to a constant in [0xffffff80, 0xffffffff] (see
-    // compiler/metal/src/metal_compiler_guards.h). Halve the dividend first, which keeps
-    // it below 2^31 and stays exact.
+    std::string emit_exact_udiv32(std::ostringstream& os, const std::string& n,
+                                  const std::string& d) {
+        const std::string name = next_tmp("udiv");
+        os << "  " << name << " = call i32 @cm_udiv32(i32 " << n << ", i32 " << d << ")\n";
+        return name;
+    }
+
     void emit_exact_division(std::ostringstream& os, const std::string& out, bool divide,
                              bool is_signed, int bits, const std::string& a,
                              const std::string& b) {
@@ -3417,11 +3534,23 @@ class GenericLlvmEmitter {
             n = select(n_negative, op("sub", "0", a), a);
             d = select(d_negative, op("sub", "0", b), b);
         }
-        const std::string q = op("shl", op("udiv", op("lshr", n, "1"), d), "1");
-        const std::string r = op("sub", n, op("mul", q, d));
-        const std::string carry = op("icmp uge", r, d);
-        std::string value = divide ? select(carry, op("add", q, "1"), q)
-                                   : select(carry, op("sub", r, d), r);
+        std::string q;
+        if (bits == 32) {
+            q = emit_exact_udiv32(os, n, d);
+        } else {
+            // Only at risk when it narrows to 32 bits.
+            const auto convert = [&](const std::string& text) {
+                const std::string name = next_tmp("div");
+                os << "  " << name << " = " << text << "\n";
+                return name;
+            };
+            const std::string narrow = op("icmp eq", op("lshr", op("or", n, d), "32"), "0");
+            const std::string small =
+                emit_exact_udiv32(os, convert("trunc i64 " + n + " to i32"),
+                                  convert("trunc i64 " + d + " to i32"));
+            q = select(narrow, convert("zext i32 " + small + " to i64"), op("udiv", n, d));
+        }
+        std::string value = divide ? q : op("sub", n, op("mul", q, d));
         if (is_signed) {
             std::string negate = n_negative;
             if (divide) {
@@ -3458,7 +3587,8 @@ class GenericLlvmEmitter {
         }
         const bool integer_division = op == "udiv" || op == "urem" || op == "sdiv" || op == "srem";
         const bool signed_division = op == "sdiv" || op == "srem";
-        if (integer_division && (bits == 64 || (bits == 32 && !signed_division))) {
+        // Division by a constant is lowered to a multiplication, which is safe.
+        if (integer_division && (bits == 64 || bits == 32) && b->starts_with('%')) {
             emit_exact_division(os, out, op.ends_with("div"), signed_division, bits, *a, *b);
         } else {
             os << "  " << out << " = " << op << " " << llvm_int_type(bits) << " " << *a << ", " << *b << "\n";
@@ -4836,12 +4966,11 @@ class GenericLlvmEmitter {
             instr.opcode.find(".const") == std::string::npos &&
             instr.opcode.find(".local") == std::string::npos &&
             is_register_name(mem.base)) {
-            if (const auto provenance = reg_pointer_as_.find(mem.base);
-                provenance != reg_pointer_as_.end()) {
-                if (provenance->second == PointerAs::kShared) addr_space = 3;
-                else if (provenance->second == PointerAs::kLocal) addr_space = 0;
-                else if (provenance->second == PointerAs::kParam) addr_space = 2;
-                else if (provenance->second == PointerAs::kGlobal) addr_space = 1;
+            if (const auto provenance = pointer_space_of(mem.base)) {
+                if (*provenance == PointerAs::kShared) addr_space = 3;
+                else if (*provenance == PointerAs::kLocal) addr_space = 0;
+                else if (*provenance == PointerAs::kParam) addr_space = 2;
+                else if (*provenance == PointerAs::kGlobal) addr_space = 1;
             }
         }
 
@@ -8841,10 +8970,9 @@ class GenericLlvmEmitter {
             return fail(instr, "atom: cannot parse memory operand");
         }
         if (is_register_name(mem.base)) {
-            if (const auto provenance = reg_pointer_as_.find(mem.base);
-                provenance != reg_pointer_as_.end()) {
-                if (provenance->second == PointerAs::kShared) addr_space = 3;
-                else if (provenance->second == PointerAs::kGlobal) addr_space = 1;
+            if (const auto provenance = pointer_space_of(mem.base)) {
+                if (*provenance == PointerAs::kShared) addr_space = 3;
+                else if (*provenance == PointerAs::kGlobal) addr_space = 1;
             }
         }
         std::optional<std::string> resolved_base;
@@ -9123,10 +9251,9 @@ class GenericLlvmEmitter {
             : llvm_int_type(bits);
         const ParsedMemOperand mem = parse_memory_operand(instr.operands[0]);
         if (!mem.ok || !is_register_name(mem.base)) return fail(instr, "red: cannot parse memory operand");
-        if (const auto provenance = reg_pointer_as_.find(mem.base);
-            provenance != reg_pointer_as_.end()) {
-            if (provenance->second == PointerAs::kShared) addr_space = 3;
-            else if (provenance->second == PointerAs::kGlobal) addr_space = 1;
+        if (const auto provenance = pointer_space_of(mem.base)) {
+            if (*provenance == PointerAs::kShared) addr_space = 3;
+            else if (*provenance == PointerAs::kGlobal) addr_space = 1;
         }
         const std::string base_i64 = emit_load_reg_bits(os, mem.base, 64);
         const std::string addr_i64 = pointer_add_bytes(os, base_i64, mem.offset);
@@ -11468,6 +11595,7 @@ LowerToLlvmResult lower_ptx_to_llvm_ir(std::string_view ptx, const LowerToLlvmOp
     ir << "attributes #0 = { \"air.kernel\" \"air.version\"=\"" << air_major << "."
        << air_minor << "\" }\n";
     ir << "attributes #1 = { convergent mustprogress nounwind willreturn }\n\n";
+    if (ir.str().find("@cm_udiv32(") != std::string::npos) ir << kExactUdiv32;
     // Apple air-opt requires the resource-limit module flags that metalfe puts
     // on native AIR. Keeping them on generated AIR also lets the runtime run
     // scalar promotion and CFG cleanup before AOT compilation; without that

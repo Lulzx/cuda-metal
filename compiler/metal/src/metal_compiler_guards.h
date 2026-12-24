@@ -6,16 +6,19 @@
 
 namespace cumetal::metal::detail {
 
-// Apple's GPU compiler miscompiles an unsigned 32-bit division or remainder
-// whose dividend it can fold to a constant in [0xffffff80, 0xffffffff]: it
-// converts the dividend to float, where those values round up to 2^32, and
-// 0xffffffffu / 3u comes back as 0xd555557e. A 64-bit division it narrows to
-// 32 bits fails the same way. Both offline and runtime compilation do it.
+// Apple's GPU compiler miscompiles a 32-bit division or remainder when it folds
+// the dividend to a constant late: it converts the dividend to float and trusts
+// the rounded value, so 0xffffffffu / 3u comes back as 0xd555557e and, once the
+// divisor folds too, 0xef6cbfc5u / 3u as 0x4fceeac4. Signed divisions and 64-bit
+// ones it narrows to 32 bits fail the same way. Both offline and runtime
+// compilation do it.
 //
-// Halving the dividend first keeps the folded constant below 2^31 and is exact,
-// so the emitter routes marked divisions through a helper that does that. It
-// costs a few instructions; divisions whose dividend depends on memory, kernel
-// parameters or thread coordinates cannot fold and are left alone.
+// The emitter routes marked divisions through a helper that estimates the
+// reciprocal of the divisor and corrects the quotient in integer arithmetic,
+// never using the native operator on 32-bit values. The helper is noinline:
+// inlined into a large kernel it can crash Apple's back end. Divisions whose
+// dividend depends on memory, kernel parameters or thread coordinates cannot
+// fold and are left alone, as are small immediates and constant divisors.
 inline constexpr std::string_view kGuardedDividendAttribute = "guarded_dividend";
 
 void mark_foldable_dividends(ir::Function& function);

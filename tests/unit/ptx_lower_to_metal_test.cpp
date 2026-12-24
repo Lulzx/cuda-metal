@@ -1289,6 +1289,18 @@ $L__BB0_2:
                     contains(clang_printf.metal_source, "vr12"),
                 "decoded printf values are written to the ring buffer")) return 1;
 
+    // The address of a string literal names a global this emitter does not
+    // declare, so the kernel is left to the LLVM path.
+    std::string literal_ptx = clang_printf_ptx;
+    const std::string stored = "    st.local.b32 [%rd2+8], %r1;\n";
+    literal_ptx.replace(literal_ptx.find(stored), stored.size(),
+                        "    mov.b64 %rd5, _$_str;\n    cvta.global.u64 %rd6, %rd5;\n"
+                        "    st.local.b64 [%rd2+8], %rd6;\n");
+    const auto literal_printf =
+        cumetal::ptx::lower_ptx_to_metal_source(literal_ptx, clang_printf_options);
+    if (!expect(!contains(literal_printf.metal_source, "_$_str"),
+                "no Metal source names an undeclared string literal")) return 1;
+
     // A struct passed to a kernel by value arrives as `.b8 name[N]` and its
     // fields are read at `[name+offset]`. Lowering that to a single scalar made
     // every field alias to the same four bytes, and reading a float field

@@ -38,7 +38,8 @@ struct RawBlock {
     std::unordered_set<std::string> uses_before_definition;
     // Clang lowers `unreachable` to a labelled block holding only `exit`, last
     // in the function or before another label. An `exit` with code behind it was
-    // written by the user and really ends the thread.
+    // written by the user and really ends the thread. Without a label the two look
+    // the same, so such a block also counts when unreachable_exit proves it dead.
     bool marks_unreachable = false;
 };
 
@@ -63,6 +64,11 @@ private:
 };
 
 void remove_unreachable_blocks(std::vector<RawBlock>& blocks);
+
+// True when `target` holds only `exit` and the branches leading to it exclude
+// every value of a masked selector, as in `switch (x & 3)` with four cases.
+// Needs predecessors to be filled in.
+bool unreachable_exit(const std::vector<RawBlock>& blocks, std::size_t target);
 
 // Per-instruction scalar facts, never pointer type evidence. The lane index
 // refers to the unchanged load's destination tuple; the value is its bit width.

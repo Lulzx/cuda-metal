@@ -132,7 +132,8 @@ public:
         // non-kernel function before emitting definitions in source order.
         for (const MslFunction& function : module.functions) {
             if (function.is_kernel) continue;
-            if (function.internal_linkage) out_ << "static inline ";
+            if (function.internal_linkage)
+                out_ << (function.no_inline ? "__attribute__((noinline)) static " : "static inline ");
             out_ << function.return_type.str() << " "
                  << sanitize_identifier(function.name) << "(";
             for (std::size_t i = 0; i < function.parameters.size(); ++i) {
@@ -159,7 +160,8 @@ public:
             if (function.is_kernel) {
                 out_ << "kernel ";
             }
-            if (function.internal_linkage) out_ << "static inline ";
+            if (function.internal_linkage)
+                out_ << (function.no_inline ? "__attribute__((noinline)) static " : "static inline ");
             out_ << function.return_type.str() << " " << name;
             // Kernel attributes (e.g. max_total_threads_per_threadgroup)
             // sit between the function name and the parameter list in MSL.
@@ -236,7 +238,13 @@ private:
                     out_ << " " << node.operation << " ";
                     print_expression(node.right, current_precedence + 1);
                 } else if constexpr (std::is_same_v<Node, MslCall>) {
-                    out_ << sanitize_identifier(node.callee) << "(";
+                    // `precise::` is Metal's namespace, not part of a CUDA name.
+                    constexpr std::string_view kPrecise = "precise::";
+                    const std::string_view callee = node.callee;
+                    if (callee.starts_with(kPrecise))
+                        out_ << kPrecise << sanitize_identifier(callee.substr(kPrecise.size())) << "(";
+                    else
+                        out_ << sanitize_identifier(callee) << "(";
                     for (std::size_t i = 0; i < node.arguments.size(); ++i) {
                         if (i != 0) out_ << ", ";
                         print_expression(node.arguments[i]);

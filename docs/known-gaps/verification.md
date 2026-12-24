@@ -10,9 +10,11 @@ The Phase 4 denominator is the reviewed 192-test manifest at
 outcome `pass`; skips and waivers are not removed from the denominator. In
 Debug builds on Apple M4 Pro (2026-11-08), with the binary shim on and off,
 each run passed all 192 with zero skips. The
-separate NVIDIA `cuda-samples` manifest has 83 enrolled headless samples; 81 pass.
-The two dynamic-parallelism samples, `cdpQuadtree` and `cdpAdvancedQuicksort`,
-have not lowered since Homebrew LLVM 23 and are recorded as `no-lowering`.
+separate NVIDIA `cuda-samples` manifest has 83 enrolled headless samples; 82 pass.
+The other, `UnifiedMemoryPerf`, usually ends in a GPU hang error. One of its
+kernels spins until the CPU sets a flag. On Apple GPUs a running kernel may not
+see that write for seconds, so the sample passes only when the CPU writes first.
+CuMetal 0.9.3, 0.9.4 and 0.9.5 each passed 1 of 12 runs.
 Both are bounded snapshots, not general CUDA compatibility percentages;
 tests and samples outside the enrollments are unclassified.
 

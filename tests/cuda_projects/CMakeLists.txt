@@ -949,6 +949,14 @@ endfunction()
 cumetal_add_two_path_fixture(shared_tiles "PASS: shared tile layout on Apple GPU")
 # Divisions and bit counts that Apple's GPU compiler gets wrong by itself.
 cumetal_add_two_path_fixture(constant_dividend "PASS: constant dividends on Apple GPU")
+add_test(NAME functional_cuda_projects_constant_dividend_legacy
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/run_strict_standalone_cu.sh
+        ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/legacy
+        constant_dividend constant_dividend.cu constant_dividend
+        "PASS: constant dividends on Apple GPU")
+set_tests_properties(functional_cuda_projects_constant_dividend_legacy PROPERTIES
+    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+    ENVIRONMENT "CUMETAL_BUILD_DIR=${CMAKE_BINARY_DIR};CUMETAL_PTX_BACKEND=legacy")
 cumetal_add_two_path_fixture(bit_counts "PASS: bit counts on Apple GPU")
 # A loop result must not overwrite the value the loop started from.
 cumetal_add_two_path_fixture(loop_exit_values "PASS: loop exit values on Apple GPU")
@@ -962,8 +970,14 @@ if(CUMETAL_CUDA_PROJECTS_PYTHON3)
         COMMAND ${CUMETAL_CUDA_PROJECTS_PYTHON3}
             ${CMAKE_SOURCE_DIR}/tests/fuzz/cuda_diff_fuzz.py
             --build-dir ${CMAKE_BINARY_DIR} --seeds 0:12 --paths native,typed,legacy)
-    set_tests_properties(functional_differential_fuzz PROPERTIES
-        SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 600)
+    # Seeds that once failed on one of the paths.
+    add_test(NAME functional_differential_fuzz_regressions
+        COMMAND ${CUMETAL_CUDA_PROJECTS_PYTHON3}
+            ${CMAKE_SOURCE_DIR}/tests/fuzz/cuda_diff_fuzz.py
+            --build-dir ${CMAKE_BINARY_DIR} --seeds 199,212,216,228,250
+            --paths native,typed,legacy)
+    set_tests_properties(functional_differential_fuzz functional_differential_fuzz_regressions
+        PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 600)
 endif()
 
 add_test(NAME functional_cuda_projects_thrust_gpu_sort

@@ -2413,6 +2413,98 @@ $L_dead:
         exiting("    st.param.b32 [func_retval0], %r1;\n    ret;\n"), call_leaves);
     ok &= expect(!user_exit.ok, "a thread exit inside a value-returning function is refused");
 
+    // Clang drops the label of an unreachable switch default when it falls
+    // through. It is unreachable only if the tested values are exhausted.
+    const auto switching = [](const std::string& last_test) {
+        return R"ptx(
+.func (.param .b32 func_retval0) picks(.param .b32 picks_param_0) {
+    .reg .pred %p<8>;
+    .reg .b32 %r<8>;
+    ld.param.b32 %r1, [picks_param_0];
+    and.b32 %r2, %r1, 3;
+    setp.gt.s32 %p1, %r2, 1;
+    @%p1 bra $L_high;
+    setp.eq.b32 %p2, %r2, 0;
+    @%p2 bra $L_a;
+    st.param.b32 [func_retval0], 11;
+    ret;
+$L_a:
+    st.param.b32 [func_retval0], 10;
+    ret;
+$L_high:
+    setp.eq.b32 %p3, %r2, 2;
+    @%p3 bra $L_a;
+)ptx" + last_test + R"ptx(
+    exit;
+$L_b:
+    st.param.b32 [func_retval0], 13;
+    ret;
+}
+)ptx";
+    };
+    const std::string call_picks = R"(
+    {
+    .param .b32 param0;
+    .param .b32 retval0;
+    st.param.b32 [param0], %r1;
+    call.uni (retval0), picks, (param0);
+    ld.param.b32 %r9, [retval0];
+    })";
+    const auto exhausted = compile(
+        switching("    setp.eq.b32 %p4, %r2, 3;\n    @%p4 bra $L_b;\n"), call_picks);
+    ok &= expect(exhausted.ok, "an exhausted switch cannot reach its exit: " + exhausted.error);
+    const auto reachable = compile(
+        switching("    setp.eq.b32 %p4, %r2, 2;\n    @%p4 bra $L_b;\n"), call_picks);
+    ok &= expect(!reachable.ok, "an exit one value still reaches is refused");
+
+    // Both sides may fold late, so signed and mid-range dividends count too.
+    const auto signed_dividend = compile("", "\n    div.s32 %r9, -1449448408, %r1;");
+    ok &= expect(signed_dividend.ok && contains(signed_dividend, "cm_div_i32(") &&
+                     contains(signed_dividend, "precise::divide("),
+                 "a large signed constant dividend is guarded: " + signed_dividend.error);
+    // Fuzz seed 7: inlined, the helper crashed Apple's back end.
+    ok &= expect(contains(signed_dividend, "__attribute__((noinline)) static uint cm_udiv32("),
+                 "the exact division stays a call");
+    const auto middle = compile("", "\n    rem.u32 %r9, 1073741827, %r1;");
+    ok &= expect(middle.ok && contains(middle, "cm_rem_u32("),
+                 "a constant dividend that rounds as a float is guarded: " + middle.error);
+
+    // bfind: the highest set bit, or 0xffffffff.
+    const auto msb = compile("", "\n    bfind.u32 %r9, %r1;");
+    ok &= expect(msb.ok && contains(msb, "clz("), "bfind.u32 lowers: " + msb.error);
+    ok &= expect(!compile("", "\n    bfind.b32 %r9, %r1;").ok, "bfind needs a signedness");
+
+    // Pointers into shared memory kept in a local table, read by a runtime
+    // index. `extra` adds one more store to the table.
+    const auto table = [&](const std::string& extra, const std::string& access) {
+        return compile("", R"(
+    .local .align 8 .b8 slots[16];
+    .reg .b64 %rx<12>;
+    mov.b64 %rx1, slots;
+    cvta.to.local.u64 %rx1, %rx1;
+    mov.b64 %rx2, tile;
+    cvta.shared.u64 %rx3, %rx2;
+    st.local.b64 [%rx1], %rx3;
+    add.u64 %rx4, %rx3, 16;
+    st.local.b64 [%rx1+8], %rx4;
+)" + extra + R"(
+    and.b32 %r2, %r1, 1;
+    mul.wide.u32 %rx5, %r2, 8;
+    add.u64 %rx6, %rx1, %rx5;
+    ld.local.b64 %rx7, [%rx6];
+    mul.wide.u32 %rx8, %r2, 4;
+    add.u64 %rx9, %rx7, %rx8;
+)" + access);
+    };
+    for (const char* access : {"    ld.b32 %r9, [%rx9];", "    ld.volatile.b32 %r9, [%rx9];"}) {
+        const auto shared = table("", access);
+        ok &= expect(shared.ok && contains(shared, "threadgroup"),
+                     std::string("a shared pointer reloaded from a local table stays shared: ") +
+                         access + shared.error);
+        const auto mixed = table("    st.local.b64 [%rx1+8], %rd2;\n", access);
+        ok &= expect(!mixed.ok, std::string("a table of shared and device pointers is refused: ") + access);
+    }
+
     // Tensor-core tile markers take threadgroup tiles only.
     const std::string declaration = R"ptx(
 .func __cumetal_wmma_f32_mma_8x8(.param .b64 d, .param .b64 a, .param .b64 b);

@@ -10,20 +10,21 @@
 namespace cumetal::metal::detail {
 namespace {
 
+bool is_signed(const ir::Operation& operation) {
+    const auto found = operation.attributes.find("signed");
+    return found != operation.attributes.end() && found->second == "true";
+}
+
 bool affected_type(const ir::Operation& operation) {
     if (operation.operands.size() < 2 || operation.attributes.contains("fp64_mode")) return false;
     const ir::Type& type = operation.operands.front().type;
     if (type.kind != ir::TypeKind::kInteger || !type.is_scalar()) return false;
-    const auto is_signed = operation.attributes.find("signed");
-    const bool signed_division =
-        is_signed != operation.attributes.end() && is_signed->second == "true";
-    // A signed 32-bit magnitude never exceeds 2^31, and narrower types never
-    // reach the affected range once promoted.
-    return type.bit_width == 64 || (type.bit_width == 32 && !signed_division);
+    // Narrower types are promoted to 32 bits before they reach Metal.
+    return type.bit_width == 64 || type.bit_width == 32;
 }
 
 // True when an immediate dividend is provably outside the affected range.
-bool immediate_is_safe(const ir::Operand& operand) {
+bool immediate_is_safe(const ir::Operand& operand, bool signed_division) {
     try {
         std::size_t used = 0;
         const std::string& text = operand.text;
@@ -32,11 +33,12 @@ bool immediate_is_safe(const ir::Operand& operand) {
         if (used + (negative ? 1u : 0u) != text.size()) return false;
         if (negative) value = 0 - value;
         if (operand.type.bit_width == 32) value = static_cast<std::uint32_t>(value);
-        const std::uint64_t magnitude = value >> 63 ? 0 - value : value;
-        const auto affected = [](std::uint64_t bits) {
-            return bits >= 0xffffff80ull && bits <= 0xffffffffull;
-        };
-        return !affected(value) && !affected(magnitude);
+        const std::uint64_t sign = 1ull << (operand.type.bit_width == 32 ? 31 : 63);
+        std::uint64_t magnitude = value;
+        if (signed_division && (value & sign)) magnitude = 0 - value;
+        if (operand.type.bit_width == 32) magnitude = static_cast<std::uint32_t>(magnitude);
+        // Exact as a float, so the folded conversion cannot round.
+        return magnitude < (1ull << 24);
     } catch (...) {
         return false;
     }
@@ -142,7 +144,7 @@ void mark_foldable_dividends(ir::Function& function) {
             // Division by a constant is lowered to a multiplication.
             if (operation.operands[1].kind == ir::OperandKind::kImmediate) continue;
             if (operation.operands[0].kind == ir::OperandKind::kImmediate &&
-                immediate_is_safe(operation.operands[0]))
+                immediate_is_safe(operation.operands[0], is_signed(operation)))
                 continue;
             operation.attributes[std::string(kGuardedDividendAttribute)] = "true";
         }

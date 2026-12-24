@@ -6,6 +6,40 @@ All notable changes to CuMetal are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.9.5] - 2026-12-24
+
+### Fixed
+
+- **Empty copies at the end of an allocation.** `cudaMemcpy` and
+  `cudaMemcpyAsync` with a count of 0 failed with `cudaErrorInvalidDevicePointer`
+  when a pointer was one past the end of its allocation. NVIDIA's `mergeSort`
+  sample stopped on this in 0.9.4.
+- **Division by Apple's GPU compiler.** The workaround for wrong constant-folded
+  quotients covered only unsigned dividends just below 2^32. Signed divisions and
+  other dividends fail as well when both sides fold late: `0xef6cbfc5u / 3u` gave
+  `0x4fceeac4`. All backends now compute such divisions in integer arithmetic.
+- **Loads placed before their address (legacy PTX).** When a block came before
+  the one that computes its address, a load from a local or shared array read
+  device memory instead.
+- **`printf` in functions that make other calls (typed PTX).** The arguments of
+  every call in the function were dropped as part of `printf`, so the kernel was
+  refused. Local variables stored next to the `printf` arguments are no longer
+  taken for arguments.
+- **Shared-memory pointers kept in local arrays (typed PTX).** A pointer reloaded
+  with a runtime index was read as device memory. It now stays a shared-memory
+  pointer, or the kernel is refused when that cannot be shown.
+
+### Added
+
+- `cdpQuadtree` and `cdpAdvancedQuicksort` compile and pass again, with 82
+  of 83 enrolled `cuda-samples` passing. `UnifiedMemoryPerf` depends on timing and
+  is now recorded as `may-hang`. Typed PTX gained device-side `cudaStreamCreateWithFlags`,
+  `cudaStreamDestroy` and error queries, launches of kernels from another
+  translation unit, `volatile` access to shared memory through generic pointers,
+  and `bfind`.
+- Typed PTX accepts the unlabelled `exit` Clang emits after a `switch` that covers
+  every value.
+
 ## [0.9.4] - 2026-12-24
 
 ### Fixed

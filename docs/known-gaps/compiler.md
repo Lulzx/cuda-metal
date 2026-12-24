@@ -110,10 +110,11 @@ prove downstream kernel correctness.
 Each was reproduced in plain MSL, without CuMetal. The first two were found on
 macOS 27.2 with Xcode 27.3; other versions have not been checked.
 
-- `uint` division and remainder return wrong results when the dividend folds to
-  a constant in `[0xffffff80, 0xffffffff]`, including 64-bit divisions the
-  compiler narrows. CuMetal divides half the dividend and corrects the result.
-  Only dividends that can fold are affected, so ordinary divisions are direct.
+- 32-bit division and remainder return wrong results when the compiler folds the
+  dividend to a constant late: `0xffffffffu / 3u` gave `0xd555557e`. Signed
+  divisions, and 64-bit ones it narrows, are affected too. CuMetal computes these
+  from a reciprocal estimate and integer corrections. Only dividends that can
+  fold are affected, so other divisions stay direct.
 - `clz` and `popcount` treat a 16-bit value sign-extended to 32 bits as if it
   were zero-extended. CuMetal counts each half-word separately, except when a
   full-width device load feeds the count.
@@ -123,15 +124,23 @@ macOS 27.2 with Xcode 27.3; other versions have not been checked.
   `ffs` is emitted as `32 - clz(x & -x)`. A program that writes this expression
   itself is not protected.
 
-Wrong results remain in rare random kernels. Of fuzz seeds 140-259, five still
-fail: 199, 228 and 250 on the direct path, 216 on legacy PTX, and 212, which
-typed PTX refuses (an unlabelled `exit` in a function that returns a value). For
-the three direct-path seeds the generated MSL gives the right answer when
-compiled for the CPU, so the fault is in Apple's compiler; no smaller pattern to
-avoid has been found. Seed 216 has not been analyzed.
+Fuzz seeds 0 to 259 match the CPU on the direct, typed and legacy paths
+(2026-12-24).
 
 `tests/cuda_projects/constant_dividend` and `bit_counts` cover the first two,
 `functional_differential_fuzz` all four.
+
+## Device-side launches
+
+- A kernel may launch kernels from its own or another translation unit, create
+  and destroy streams, and query errors. Launches run one after another in issue
+  order after the parent finishes, whatever stream they name. A launch that
+  cannot run is reported to the host; device-side error queries always return
+  `cudaSuccess`.
+- Pointers to shared memory kept in a local array can be reloaded with a runtime
+  index when the function keeps no other address or computed value in local
+  memory. Otherwise the reload could name shared or device memory, and typed PTX
+  refuses the kernel.
 
 ## Typed CuMetal IR migration
 

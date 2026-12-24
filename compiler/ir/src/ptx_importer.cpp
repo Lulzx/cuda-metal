@@ -971,6 +971,102 @@ MemoryOrdering memory_ordering_from_opcode(std::string_view opcode) {
     return MemoryOrdering::kRelaxed;
 }
 
+// Kernels a module launches but another translation unit defines. PTX declares
+// them `.extern .func NAME (...)` with no result, exactly like a missing device
+// function, so accept them only in a module that launches and has no indirect
+// call: there the address can be nothing but a launch token, which the runtime
+// looks up in every registered module and reports when none defines it.
+std::unordered_set<std::string> external_kernels(std::string_view ptx) {
+    std::unordered_set<std::string> names;
+    if (ptx.find("cudaLaunchDevice") == std::string_view::npos ||
+        ptx.find(".callprototype") != std::string_view::npos)
+        return names;
+    static const std::regex declaration(R"(\.extern\s+\.func\s+([A-Za-z_$][\w$]*)\s*\()");
+    const std::string text(ptx);
+    for (std::sregex_iterator it(text.begin(), text.end(), declaration), end; it != end; ++it)
+        names.insert((*it)[1].str());
+    return names;
+}
+
+// PTX bodies for the CUDA runtime calls a kernel may make around a device-side
+// launch. Declared-only in the module, they are compiled like any other helper.
+//
+// The host runs queued launches and copies one after another in issue order, so
+// a device stream needs no state: any handle distinct from the default streams
+// will do. A launch or copy that cannot be queued or run is reported by the host
+// from the parent's launch, which leaves no error for the device to read.
+std::string device_runtime_definitions(std::string_view ptx) {
+    static constexpr std::pair<std::string_view, std::string_view> kDefinitions[] = {
+        {"cudaStreamCreateWithFlags", R"ptx(
+.visible .func (.param .b32 func_retval0) cudaStreamCreateWithFlags(
+    .param .b64 cudaStreamCreateWithFlags_param_0,
+    .param .b32 cudaStreamCreateWithFlags_param_1
+)
+{
+    .reg .b64 %rd<2>;
+    ld.param.b64 %rd1, [cudaStreamCreateWithFlags_param_0];
+    st.b64 [%rd1], 256;
+    st.param.b32 [func_retval0], 0;
+    ret;
+}
+)ptx"},
+        {"cudaStreamDestroy", R"ptx(
+.visible .func (.param .b32 func_retval0) cudaStreamDestroy(
+    .param .b64 cudaStreamDestroy_param_0
+)
+{
+    st.param.b32 [func_retval0], 0;
+    ret;
+}
+)ptx"},
+        {"cudaGetLastError", R"ptx(
+.visible .func (.param .b32 func_retval0) cudaGetLastError()
+{
+    st.param.b32 [func_retval0], 0;
+    ret;
+}
+)ptx"},
+        {"cudaPeekAtLastError", R"ptx(
+.visible .func (.param .b32 func_retval0) cudaPeekAtLastError()
+{
+    st.param.b32 [func_retval0], 0;
+    ret;
+}
+)ptx"},
+        // Reached only after an error, which the calls above never report.
+        {"cudaGetErrorString", R"ptx(
+.visible .func (.param .b64 func_retval0) cudaGetErrorString(
+    .param .b32 cudaGetErrorString_param_0
+)
+{
+    st.param.b64 [func_retval0], 0;
+    ret;
+}
+)ptx"},
+    };
+    std::string definitions;
+    for (const auto& [name, body] : kDefinitions) {
+        // Only for a declaration, `.extern .func (...) name`: a module that
+        // defines the symbol itself keeps its own body.
+        for (std::size_t at = ptx.find(".extern"); at != std::string_view::npos;
+             at = ptx.find(".extern", at + 1)) {
+            const std::string_view declaration = ptx.substr(at, ptx.find(';', at) - at);
+            const std::size_t found = declaration.find(name);
+            if (found == std::string_view::npos || declaration.find(".func") == std::string_view::npos)
+                continue;
+            const char before = declaration[found - 1];
+            const std::size_t end = found + name.size();
+            if (std::isspace(static_cast<unsigned char>(before)) &&
+                (end == declaration.size() || declaration[end] == '(' ||
+                 std::isspace(static_cast<unsigned char>(declaration[end])))) {
+                definitions += body;
+                break;
+            }
+        }
+    }
+    return definitions;
+}
+
 // A load or store that PTX makes single-copy atomic and visible across thread
 // blocks: `.relaxed`/`.acquire`/`.release` at `.gpu`/`.sys` scope, or
 // `.volatile`, on global (or generic) memory. CUB's decoupled look-back publishes
@@ -1017,6 +1113,8 @@ struct Importer {
     std::unordered_set<std::string> heap_functions;
     std::unordered_set<std::string> launch_queue_functions;
     std::unordered_set<std::string> launchable_kernel_names;
+    // Kernels another translation unit defines, declared `.extern .func`.
+    std::unordered_set<std::string> external_kernel_names;
     struct CallPrototype {
         std::vector<Type> returns;
         std::vector<Type> parameters;
@@ -1503,6 +1601,9 @@ struct Importer {
                 raw_blocks[successor].predecessors.push_back(i);
             }
         }
+        for (std::size_t i = 0; i < raw_blocks.size(); ++i)
+            if (!raw_blocks[i].marks_unreachable && detail::unreachable_exit(raw_blocks, i))
+                raw_blocks[i].marks_unreachable = true;
     }
 
     static bool is_narrow_parameter_load(const Instruction& instruction, const Type& slot) {
@@ -2004,7 +2105,7 @@ struct Importer {
                     }
                 }
                 if (inferred.kind == TypeKind::kVoid) return fail(&instruction, "void PTX call has a return slot");
-            } else if (root == "clz" || root == "popc") inferred = Type::integer(32);
+            } else if (root == "clz" || root == "popc" || root == "bfind") inferred = Type::integer(32);
             else if (root == "cvt") inferred = ptx_cvt_result_type(instruction.opcode);
             else if (root == "setp" || root == "isspacep" || instruction.opcode == "bar.red.or.pred" || instruction.opcode == "bar.red.and.pred") inferred = Type::predicate();
             else if (root == "vote") inferred = instruction.opcode.find(".ballot.") != std::string::npos
@@ -2902,6 +3003,114 @@ struct Importer {
                 }
             }
             return loads;
+        };
+
+        // Full-width private loads, still integers, that feed an address through
+        // additions in a function that stores a shared-memory pointer privately.
+        struct PrivateReloads {
+            std::vector<const Instruction*> loads;
+            // Private storage can hold no other address: every store into it is
+            // a shared-memory pointer or a literal, and it never escapes. A
+            // reload used as an address is then a shared-memory pointer,
+            // whatever its index.
+            bool only_threadgroup = true;
+            bool holds_threadgroup = false;
+        };
+        std::unordered_set<const Instruction*> uniform_reloads;
+        const auto indexed_threadgroup_reloads = [&] {
+            PrivateReloads reloads;
+            const auto private_load = [](const Instruction& instruction) {
+                return root_opcode(instruction.opcode) == "ld" &&
+                    instruction.opcode.find(".local") != std::string::npos &&
+                    memory_vector_width(instruction.opcode) == 1 &&
+                    ptx_scalar_type(instruction.opcode).bit_width == 64;
+            };
+            std::unordered_map<ValueId, const Instruction*> definitions;
+            std::unordered_map<const Instruction*, std::vector<ValueId>> inputs;
+            std::unordered_map<ValueId, std::vector<ValueId>> joins;
+            std::vector<ValueId> pending;
+            for (std::size_t b = 0; b < raw_blocks.size(); ++b) {
+                for (const auto& [name, value] : block_arguments[b])
+                    for (const auto predecessor : raw_blocks[b].predecessors)
+                        joins[value].push_back(outgoing[predecessor].at(name));
+                detail::BlockEnvironment environment(incoming[b]);
+                for (const Instruction* instruction : raw_blocks[b].instructions) {
+                    const std::string root = root_opcode(instruction->opcode);
+                    const auto value_of = [&](std::string_view operand) {
+                        return environment.find(first_register(operand));
+                    };
+                    const auto type_of = [&](const std::optional<ValueId>& value) {
+                        return value && value_types.contains(*value) ? value_types.at(*value)
+                                                                      : Type::void_type();
+                    };
+                    if (root == "st" && instruction->operands.size() >= 2) {
+                        const std::string& contents = instruction->operands[1];
+                        const Type stored = contents.find('{') == std::string::npos
+                            ? type_of(value_of(contents)) : Type::void_type();
+                        const bool shared = stored.is_pointer() &&
+                            stored.address_space == AddressSpace::kThreadgroup;
+                        const Type address = type_of(value_of(instruction->operands[0]));
+                        const bool into_private = instruction->opcode.find(".local") != std::string::npos ||
+                            (address.is_pointer() && (address.address_space == AddressSpace::kPrivate ||
+                                                      address.address_space == AddressSpace::kNone));
+                        reloads.holds_threadgroup |= into_private && shared;
+                        if (into_private && !shared && !integer_literal(contents))
+                            reloads.only_threadgroup = false;
+                        // Its address handed on, private storage has unseen writers.
+                        if (!into_private && stored.is_pointer() &&
+                            stored.address_space == AddressSpace::kPrivate)
+                            reloads.only_threadgroup = false;
+                    }
+                    if ((root == "add" || root == "sub" || root == "mov") &&
+                        instruction->predicate.empty()) {
+                        for (std::size_t i = 1; i < instruction->operands.size(); ++i)
+                            if (const auto value = value_of(instruction->operands[i]))
+                                inputs[instruction].push_back(*value);
+                    }
+                    const bool load = root == "ld", store = root == "st";
+                    if ((load || store) && instruction->operands.size() >= 2 &&
+                        instruction->opcode.find(".param") == std::string::npos) {
+                        const auto address = value_of(instruction->operands[load ? 1 : 0]);
+                        if (address && type_of(address) == Type::integer(64)) pending.push_back(*address);
+                    }
+                    const auto destinations = ssa_destinations(*instruction);
+                    const auto& results = instruction_results.at(instruction);
+                    for (std::size_t i = 0; i < destinations.size(); ++i) {
+                        environment.define(destinations[i], results[i]);
+                        definitions[results[i]] = instruction;
+                    }
+                }
+            }
+            if (!reloads.holds_threadgroup) {
+                reloads.only_threadgroup = false;
+                return reloads;
+            }
+            const auto other_load = [&](ValueId value) {
+                const auto definition = definitions.find(value);
+                return definition != definitions.end() &&
+                    root_opcode(definition->second->opcode) == "ld" && !private_load(*definition->second);
+            };
+            std::unordered_set<ValueId> visited;
+            while (!pending.empty()) {
+                const ValueId value = pending.back();
+                pending.pop_back();
+                if (!visited.insert(value).second || !value_types.contains(value) ||
+                    value_types.at(value) != Type::integer(64)) continue;
+                if (const auto join = joins.find(value); join != joins.end()) {
+                    pending.insert(pending.end(), join->second.begin(), join->second.end());
+                    continue;
+                }
+                const auto definition = definitions.find(value);
+                if (definition == definitions.end()) continue;
+                if (private_load(*definition->second)) {
+                    reloads.loads.push_back(definition->second);
+                } else if (const auto sources = inputs.find(definition->second); sources != inputs.end()) {
+                    // A base read from other memory makes the rest an index.
+                    if (std::none_of(sources->second.begin(), sources->second.end(), other_load))
+                        pending.insert(pending.end(), sources->second.begin(), sources->second.end());
+                }
+            }
+            return reloads;
         };
 
         // The bounded table scan above only discovers candidates. Its textual
@@ -4175,6 +4384,18 @@ struct Importer {
                 // cannot use concrete-pointer traversal cutoffs.
                 if (!solve_value_types(!invalidated_local_cell_hints,
                                        needs_address_demands ? &demand : nullptr)) return false;
+                const PrivateReloads reloads = indexed_threadgroup_reloads();
+                if (reloads.only_threadgroup) {
+                    // The table's contents settle these without a store proof,
+                    // which a runtime index would defeat.
+                    std::erase_if(local_load_proofs, [&](const auto& proof) {
+                        const bool shared = proof.second.size() == 1 && proof.second.contains(0) &&
+                            proof.second.at(0).is_pointer() &&
+                            proof.second.at(0).address_space == AddressSpace::kThreadgroup;
+                        if (shared) uniform_reloads.insert(proof.first);
+                        return shared;
+                    });
+                }
                 if (needs_address_demands) {
                     // Address demand does not establish pointer provenance.
                     // Only demanded joins expand; scalar live-in values need
@@ -4189,12 +4410,24 @@ struct Importer {
                             invalidated_local_cell_hints;
                         if (values.empty() || (!normalized && memory_vector_width(instruction->opcode) == 1))
                             continue;
+                        if (uniform_reloads.contains(proof_key(instruction))) continue;
                         const bool private_symbol = local_depots.contains(
                             parameter_name_from_operand(instruction->operands[1]));
                         const bool private_value = candidate.address && value_types.contains(*candidate.address) &&
                             value_types.at(*candidate.address).is_pointer() &&
                             value_types.at(*candidate.address).address_space == AddressSpace::kPrivate;
                         if (!private_symbol && !private_value) continue;
+                        // Whatever the index, such a table yields one address space.
+                        if (reloads.only_threadgroup && values.size() == 1 &&
+                            ptx_scalar_type(instruction->opcode) == Type::integer(64) &&
+                            (demand.values.contains(values[0]) || value_types.at(values[0]).is_pointer())) {
+                            const Type shared = Type::pointer(Type::integer(8), AddressSpace::kThreadgroup);
+                            auto& known = pointer_load_types[proof_key(instruction)][0];
+                            added |= known != shared;
+                            known = shared;
+                            uniform_reloads.insert(proof_key(instruction));
+                            continue;
+                        }
                         for (std::size_t lane = 0; lane < values.size(); ++lane) {
                             const auto type = value_types.at(values[lane]);
                             if (demand.values.contains(values[lane]) &&
@@ -4208,6 +4441,40 @@ struct Importer {
                         }
                     }
                 }
+                // An address computed as `table[i] + offset` demands neither
+                // operand by itself, so a shared-memory pointer kept in a local
+                // table would stay an integer and be dereferenced as device
+                // memory. Type such reloads here, from the table's contents or
+                // from the reaching-store proof.
+                for (const Instruction* load : reloads.loads) {
+                    const Instruction* key = proof_key(load);
+                    if (local_load_proofs.contains(key) || pointer_load_types.contains(key)) continue;
+                    if (reloads.only_threadgroup) {
+                        pointer_load_types[key][0] =
+                            Type::pointer(Type::integer(8), AddressSpace::kThreadgroup);
+                        uniform_reloads.insert(key);
+                        added = true;
+                        continue;
+                    }
+                    // A failed attempt publishes nothing.
+                    const auto saved_guards = unbounded_store_guard_requests;
+                    const std::string saved_error = result.error;
+                    decltype(local_load_proofs) attempt = local_load_proofs;
+                    attempt[key][0] = Type::pointer(Type::integer(8), AddressSpace::kNone);
+                    PointerLoadTypes proven;
+                    const bool valid = validate_local_load_proofs(attempt, proven);
+                    const auto found = proven.find(key);
+                    if (valid && !deferred_proof_pending && found != proven.end() &&
+                        found->second.contains(0) && found->second.at(0).is_pointer() &&
+                        found->second.at(0).address_space != AddressSpace::kNone)
+                        local_load_proofs[key][0] = attempt[key][0];
+                    unbounded_store_guard_requests = saved_guards;
+                    result.error = saved_error;
+                    deferred_proof_pending = false;
+                    deferred_proof_reason.clear();
+                    deferred_sibling_loads.clear();
+                }
+                if (added) continue;
                 // A generic use proves pointer-ness only. Every reaching
                 // initializing/overlapping store must agree before that fact
                 // can be refined to a concrete address space. Publish nothing
@@ -4302,6 +4569,11 @@ struct Importer {
                     return fail(nullptr, "unsupported local pointer memory proof: " +
                                              deferred_reason);
                 }
+                if (const auto last = indexed_threadgroup_reloads();
+                    !last.loads.empty() || (!last.only_threadgroup && !uniform_reloads.empty()))
+                    return fail(last.loads.empty() ? *uniform_reloads.begin() : last.loads.front(),
+                                "unsupported local pointer memory proof: a pointer reloaded from "
+                                "private storage may address shared or device memory");
                 if (invalidated_local_cell_hints && !solve_value_types(true)) return false;
                 break;
             }
@@ -4570,7 +4842,8 @@ struct Importer {
         // A kernel symbol used as a value is a device-launch token, never a
         // dereferenceable address: registration resolves records by the
         // stable name token, so materialize that constant directly.
-        if (launchable_kernel_names.contains(symbol) ||
+        // One defined in another translation unit is found by the same token.
+        if (launchable_kernel_names.contains(symbol) || external_kernel_names.contains(symbol) ||
             device_functions.contains(symbol)) {
             return Operand::immediate(
                 std::to_string(device_kernel_token(symbol)), Type::integer(64));
@@ -7120,6 +7393,46 @@ struct Importer {
                 operation.opcode = OpCode::kConvert;
                 operation.operands = {count};
             }
+        } else if (root == "bfind") {
+            const Type source_type = ptx_scalar_type(instruction.opcode);
+            const std::string kind = instruction.opcode.substr(instruction.opcode.rfind('.') + 1);
+            const bool shift_amount = instruction.opcode == "bfind.shiftamt." + kind;
+            if ((!shift_amount && instruction.opcode != "bfind." + kind) ||
+                (kind != "u32" && kind != "s32" && kind != "u64" && kind != "s64") ||
+                instruction.operands.size() != 2 || destinations.size() != 1 ||
+                operation.results.size() != 1)
+                return fail(&instruction, "typed PTX bfind requires bfind{.shiftamt}.{u,s}{32,64} with one destination and one source");
+            const Type u32 = Type::integer(32);
+            const auto number = [&](std::uint32_t value, const Type& type) {
+                return expressions.emit(OpCode::kConvert, type,
+                    {Operand::immediate(std::to_string(value), type)});
+            };
+            const std::uint32_t top = source_type.bit_width - 1;
+            Operand input = expressions.low_integer_bits(bit_container_operand(1, source_type), source_type);
+            if (input.type != source_type)
+                return fail(&instruction, "typed PTX bfind source width does not match its type");
+            if (input.kind == OperandKind::kImmediate)
+                input = expressions.emit(OpCode::kConvert, source_type, {input});
+            // A signed source is searched for its first bit unlike the sign.
+            if (kind.front() == 's') {
+                const Operand sign = expressions.emit(OpCode::kShiftRight, source_type,
+                    {input, number(top, source_type)}, {{"signed", "true"}});
+                input = expressions.emit(OpCode::kBitXor, source_type, {input, sign});
+            }
+            Operand count = expressions.emit(OpCode::kCall, source_type, {input},
+                {{"builtin", "true"}, {"callee", "clz"}});
+            if (source_type != u32) count = expressions.emit(OpCode::kConvert, u32, {count});
+            // No bit found is 0xffffffff in both forms: `top - count` already
+            // wraps to it, the shift amount has to select it.
+            if (shift_amount) {
+                const Operand found = expressions.emit(OpCode::kCompare, Type::predicate(),
+                    {count, number(top, u32)}, {{"predicate", "le"}});
+                operation.opcode = OpCode::kSelect;
+                operation.operands = {found, count, number(0xffffffffu, u32)};
+            } else {
+                operation.opcode = OpCode::kSub;
+                operation.operands = {number(top, u32), count};
+            }
         } else if (root == "shf" || root == "prmt") {
             const bool permute = instruction.opcode == "prmt.b32";
             const bool funnel = instruction.opcode == "shf.l.wrap.b32" ||
@@ -9324,9 +9637,11 @@ PtxImportResult import_ptx_once(std::string_view ptx, const PtxImportOptions& op
     // Parse the module first; strict opcode checks apply to the selected entry
     // and its reachable helpers, not unrelated kernels in the same PTX file.
     parse_options.strict = false;
+    const std::string runtime_calls = device_runtime_definitions(ptx);
     auto parsed = [&] {
         common::CompileTrace trace("ptx_parse", ptx.size());
-        return cumetal::ptx::parse_ptx(ptx, parse_options);
+        if (runtime_calls.empty()) return cumetal::ptx::parse_ptx(ptx, parse_options);
+        return cumetal::ptx::parse_ptx(std::string(ptx) + runtime_calls, parse_options);
     }();
     if (!parsed.ok) {
         importer.result.error = parsed.error;
@@ -9413,6 +9728,7 @@ PtxImportResult import_ptx_once(std::string_view ptx, const PtxImportOptions& op
     const cumetal::ptx::EntryFunction* selected_entry = importer.entry;
     for (const cumetal::ptx::EntryFunction& candidate : parsed.module.entries)
         importer.launchable_kernel_names.insert(candidate.name);
+    importer.external_kernel_names = external_kernels(ptx);
     for (const cumetal::ptx::EntryFunction& function : parsed.module.functions) {
         importer.device_functions.emplace(function.name, &function);
     }
@@ -9788,6 +10104,7 @@ PtxImportResult import_ptx_once(std::string_view ptx, const PtxImportOptions& op
         next.heap_functions = importer.heap_functions;
         next.launch_queue_functions = importer.launch_queue_functions;
         next.launchable_kernel_names = importer.launchable_kernel_names;
+        next.external_kernel_names = importer.external_kernel_names;
         next.call_prototypes = importer.call_prototypes;
         next.threadgroup_symbols = importer.threadgroup_symbols;
         next.promoted_global_symbols = importer.promoted_global_symbols;

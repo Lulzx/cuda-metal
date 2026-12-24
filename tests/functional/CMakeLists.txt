@@ -4935,6 +4935,16 @@ if(CUMETAL_ENABLE_CUDA_REGISTRATION)
 
     # Same probe through the typed PTX backend's hidden launch-queue
     # channel, registered via the fatbin shim and drained by the runtime.
+    # A launching kernel with device streams, printf beside other calls, bfind,
+    # and shared-memory pointers kept in a local table.
+    add_test(
+        NAME functional_device_launch_shapes
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/run_rdc_fixture.sh
+                ${CMAKE_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR} device_launch_shapes
+                "PASS: device launch shapes on Apple GPU")
+    set_tests_properties(functional_device_launch_shapes PROPERTIES
+        SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
+        ENVIRONMENT "CUMETAL_BUILD_DIR=${CMAKE_BINARY_DIR};CUMETAL_PTX_BACKEND=cumetal-ir")
     add_test(
         NAME functional_typed_device_launch_queue
         COMMAND bash

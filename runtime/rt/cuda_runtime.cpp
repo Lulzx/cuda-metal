@@ -1631,7 +1631,10 @@ bool is_runtime_kernel_handle(const void* function) {
            cumetal::registration::is_registered_kernel(function);
 }
 
-cudaError_t resolve_memcpy_kind(void* dst, const void* src, cudaMemcpyKind kind, cudaMemcpyKind* resolved_kind) {
+// An empty copy touches no memory, so its pointers are not checked: they often
+// sit one past the end of an allocation, which belongs to none.
+cudaError_t resolve_memcpy_kind(void* dst, const void* src, size_t count, cudaMemcpyKind kind,
+                                cudaMemcpyKind* resolved_kind) {
     if (resolved_kind == nullptr) {
         return cudaErrorInvalidValue;
     }
@@ -1639,6 +1642,10 @@ cudaError_t resolve_memcpy_kind(void* dst, const void* src, cudaMemcpyKind kind,
     const cudaError_t kind_status = validate_memcpy_kind(kind);
     if (kind_status != cudaSuccess) {
         return kind_status;
+    }
+    if (count == 0) {
+        *resolved_kind = kind;
+        return cudaSuccess;
     }
 
     const bool dst_is_device = is_device_pointer(dst);
@@ -1684,6 +1691,7 @@ cudaError_t resolve_memcpy_kind(void* dst, const void* src, cudaMemcpyKind kind,
 }
 
 cudaError_t resolve_memcpy_to_symbol_kind(const void* src,
+                                          size_t count,
                                           cudaMemcpyKind kind,
                                           cudaMemcpyKind* resolved_kind) {
     if (resolved_kind == nullptr) {
@@ -1701,7 +1709,7 @@ cudaError_t resolve_memcpy_to_symbol_kind(const void* src,
             *resolved_kind = cudaMemcpyHostToDevice;
             return cudaSuccess;
         case cudaMemcpyDeviceToDevice:
-            if (!src_is_device) {
+            if (!src_is_device && count > 0) {
                 return cudaErrorInvalidDevicePointer;
             }
             *resolved_kind = cudaMemcpyDeviceToDevice;
@@ -1712,6 +1720,7 @@ cudaError_t resolve_memcpy_to_symbol_kind(const void* src,
 }
 
 cudaError_t resolve_memcpy_from_symbol_kind(void* dst,
+                                            size_t count,
                                             cudaMemcpyKind kind,
                                             cudaMemcpyKind* resolved_kind) {
     if (resolved_kind == nullptr) {
@@ -1729,7 +1738,7 @@ cudaError_t resolve_memcpy_from_symbol_kind(void* dst,
             *resolved_kind = cudaMemcpyDeviceToHost;
             return cudaSuccess;
         case cudaMemcpyDeviceToDevice:
-            if (!dst_is_device) {
+            if (!dst_is_device && count > 0) {
                 return cudaErrorInvalidDevicePointer;
             }
             *resolved_kind = cudaMemcpyDeviceToDevice;
@@ -3725,7 +3734,7 @@ cudaError_t cudaMemcpy(void* dst, const void* src, size_t count, cudaMemcpyKind 
     }
 
     cudaMemcpyKind resolved_kind = cudaMemcpyDefault;
-    const cudaError_t kind_status = resolve_memcpy_kind(dst, src, kind, &resolved_kind);
+    const cudaError_t kind_status = resolve_memcpy_kind(dst, src, count, kind, &resolved_kind);
     if (kind_status != cudaSuccess) {
         return fail(kind_status);
     }
@@ -3789,7 +3798,7 @@ cudaError_t cudaMemcpyAsync(void* dst,
     }
 
     cudaMemcpyKind resolved_kind = cudaMemcpyDefault;
-    const cudaError_t kind_status = resolve_memcpy_kind(dst, src, kind, &resolved_kind);
+    const cudaError_t kind_status = resolve_memcpy_kind(dst, src, count, kind, &resolved_kind);
     if (kind_status != cudaSuccess) {
         return fail(kind_status);
     }
@@ -3900,7 +3909,7 @@ cudaError_t cudaMemcpyToSymbol(const void* symbol,
     }
 
     cudaMemcpyKind resolved_kind = cudaMemcpyDefault;
-    const cudaError_t kind_status = resolve_memcpy_to_symbol_kind(src, kind, &resolved_kind);
+    const cudaError_t kind_status = resolve_memcpy_to_symbol_kind(src, count, kind, &resolved_kind);
     if (kind_status != cudaSuccess) {
         return fail(kind_status);
     }
@@ -3940,7 +3949,7 @@ cudaError_t cudaMemcpyFromSymbol(void* dst,
     }
 
     cudaMemcpyKind resolved_kind = cudaMemcpyDefault;
-    const cudaError_t kind_status = resolve_memcpy_from_symbol_kind(dst, kind, &resolved_kind);
+    const cudaError_t kind_status = resolve_memcpy_from_symbol_kind(dst, count, kind, &resolved_kind);
     if (kind_status != cudaSuccess) {
         return fail(kind_status);
     }
@@ -3981,7 +3990,7 @@ cudaError_t cudaMemcpyToSymbolAsync(const void* symbol,
     }
 
     cudaMemcpyKind resolved_kind = cudaMemcpyDefault;
-    const cudaError_t kind_status = resolve_memcpy_to_symbol_kind(src, kind, &resolved_kind);
+    const cudaError_t kind_status = resolve_memcpy_to_symbol_kind(src, count, kind, &resolved_kind);
     if (kind_status != cudaSuccess) {
         return fail(kind_status);
     }
@@ -4025,7 +4034,7 @@ cudaError_t cudaMemcpyFromSymbolAsync(void* dst,
     }
 
     cudaMemcpyKind resolved_kind = cudaMemcpyDefault;
-    const cudaError_t kind_status = resolve_memcpy_from_symbol_kind(dst, kind, &resolved_kind);
+    const cudaError_t kind_status = resolve_memcpy_from_symbol_kind(dst, count, kind, &resolved_kind);
     if (kind_status != cudaSuccess) {
         return fail(kind_status);
     }
@@ -4134,7 +4143,7 @@ cudaError_t cudaMemcpy2D(void* dst, size_t dpitch,
 
     if (width > 0 && height > 0) {
         cudaMemcpyKind resolved_kind = cudaMemcpyDefault;
-        const cudaError_t kind_status = resolve_memcpy_kind(dst, src, kind, &resolved_kind);
+        const cudaError_t kind_status = resolve_memcpy_kind(dst, src, width, kind, &resolved_kind);
         if (kind_status != cudaSuccess) {
             return fail(kind_status);
         }

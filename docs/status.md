@@ -15,10 +15,9 @@ is split by subsystem.
 ## Snapshot
 
 <!-- cw:block status.snapshot -->
-- Enrolled headless `cuda-samples`: **81/83 pass**, zero waivers. The two
-  dynamic-parallelism samples (`cdpQuadtree`, `cdpAdvancedQuicksort`) have not
-  lowered since Homebrew LLVM 23 and are recorded as `no-lowering` (2026-11-22). The cooperative CG entry requires
-  both its device residual and independent host equation error.
+- Enrolled headless `cuda-samples`: **82/83 pass**, zero waivers (2026-12-24).
+  `UnifiedMemoryPerf` [may hang](known-gaps/verification.md#conformance-denominator).
+  The cooperative CG entry requires both its device residual and independent host equation error.
 - Production-metallib source corpus with CUDA Clang 21-23: direct typed IR
   **63/63**, typed PTX **62/63**, legacy PTX **55/63**.
 - Exact in-tree numerical corpus: typed PTX **58/58** and direct native AOT

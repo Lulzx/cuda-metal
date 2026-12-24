@@ -244,6 +244,8 @@ struct MslFunction {
     // PTX module may be lowered to its own .metal file and linked into one
     // metallib, so an external helper defined by two of them collides.
     bool internal_linkage = false;
+    // With internal_linkage, keeps the helper a real call.
+    bool no_inline = false;
 };
 
 struct MslStructField {

@@ -1128,7 +1128,67 @@ std::string guarded_division_name(const ir::Operation& operation) {
            std::to_string(operation.operands.front().type.bit_width);
 }
 
-// Exact division through a halved dividend; see metal_compiler_guards.h.
+// Exact unsigned division without the native operator; see
+// metal_compiler_guards.h. The reciprocal estimate never exceeds 2^32 / d, one
+// Newton step leaves the quotient at most two short, and both corrections are
+// applied. The 64-bit form is only at risk when it narrows to 32 bits.
+MslFunction make_exact_division_helper(std::uint32_t bits) {
+    const MslType u32 = MslType::uint(32), type = MslType::uint(bits);
+    const auto id = [](const char* name, const MslType& of) {
+        return MslExpression::identifier(name, of);
+    };
+    const auto number = [](const char* text, const MslType& of) {
+        return MslExpression::literal(text, of);
+    };
+    const auto bin = [](const char* op, MslExpr left, MslExpr right, const MslType& of) {
+        return MslExpression::binary(op, std::move(left), std::move(right), of);
+    };
+    MslFunction helper;
+    helper.name = "cm_udiv" + std::to_string(bits);
+    helper.return_type = type;
+    helper.parameters = {{.type = type, .name = "n"}, {.type = type, .name = "d"}};
+    helper.internal_linkage = true;
+    const auto let = [&](const char* name, MslExpr value) {
+        helper.statements.push_back(MslStatement::variable(type, name, std::move(value), true));
+    };
+    const MslExpr n = id("n", type), d = id("d", type);
+    if (bits == 64) {
+        const MslExpr narrow = bin("==", bin(">>", bin("|", n, d, type), number("32u", u32), type),
+                                   number("0ul", type), MslType::boolean());
+        helper.statements.push_back(MslStatement::return_statement(MslExpression::conditional(
+            narrow,
+            MslExpression::cast(type, MslExpression::call("cm_udiv32",
+                                                          {MslExpression::cast(u32, n),
+                                                           MslExpression::cast(u32, d)}, u32)),
+            bin("/", n, d, type), type)));
+        return helper;
+    }
+    // Inlined into a large kernel, this body can crash Apple's back end while it
+    // creates the pipeline.
+    helper.no_inline = true;
+    const MslType f32 = MslType::floating(32);
+    const auto mulhi = [&](MslExpr left, MslExpr right) {
+        return MslExpression::call("mulhi", {std::move(left), std::move(right)}, u32);
+    };
+    const MslExpr e = id("e", u32), z = id("z", u32), q = id("q", u32), r = id("r", u32);
+    let("e", MslExpression::cast(
+                 u32, MslExpression::call("precise::divide",
+                                          {number("4294966784.0f", f32),
+                                           MslExpression::cast(f32, d)}, f32)));
+    let("z", bin("+", e,
+                 mulhi(bin("*", bin("-", number("0u", u32), d, u32), e, u32), e), u32));
+    let("q", mulhi(n, z));
+    let("r", bin("-", n, bin("*", q, d, u32), u32));
+    const MslExpr once = bin(">=", r, d, MslType::boolean());
+    const MslExpr twice = bin(">=", bin("-", r, d, u32), d, MslType::boolean());
+    helper.statements.push_back(MslStatement::return_statement(MslExpression::conditional(
+        once,
+        MslExpression::conditional(twice, bin("+", q, number("2u", u32), u32),
+                                   bin("+", q, number("1u", u32), u32), u32),
+        q, u32)));
+    return helper;
+}
+
 MslFunction make_guarded_division_helper(const ir::Operation& operation) {
     const std::uint32_t bits = operation.operands.front().type.bit_width;
     const bool is_signed = is_signed_operation(operation);
@@ -1141,9 +1201,7 @@ MslFunction make_guarded_division_helper(const ir::Operation& operation) {
     const auto bin = [&](std::string op, MslExpr left, MslExpr right) {
         return MslExpression::binary(std::move(op), std::move(left), std::move(right), bare);
     };
-    const auto number = [&](const char* digits) {
-        return MslExpression::literal(std::string(digits) + (bits == 64 ? "ul" : "u"), bare);
-    };
+    const MslExpr zero = MslExpression::literal(bits == 64 ? "0ul" : "0u", bare);
     const auto negative = [&](std::string name) {
         return MslExpression::binary("<", MslExpression::identifier(std::move(name), type),
                                      MslExpression::literal("0", type), MslType::boolean());
@@ -1156,8 +1214,7 @@ MslFunction make_guarded_division_helper(const ir::Operation& operation) {
     const auto magnitude = [&](std::string name) {
         const MslExpr raw =
             MslExpression::cast(bare, MslExpression::identifier(name, type));
-        return is_signed ? MslExpression::conditional(negative(name),
-                                                      bin("-", number("0"), raw), raw, bare)
+        return is_signed ? MslExpression::conditional(negative(name), bin("-", zero, raw), raw, bare)
                          : raw;
     };
     const auto let = [&](std::string name, MslExpr value) {
@@ -1166,12 +1223,9 @@ MslFunction make_guarded_division_helper(const ir::Operation& operation) {
     };
     let("n", magnitude("a"));
     let("d", magnitude("b"));
-    let("q", bin("<<", bin("/", bin(">>", id("n"), number("1")), id("d")), number("1")));
-    let("r", bin("-", id("n"), bin("*", id("q"), id("d"))));
-    const MslExpr carry = MslExpression::binary(">=", id("r"), id("d"), MslType::boolean());
-    let("m", divide ? MslExpression::conditional(carry, bin("+", id("q"), number("1")), id("q"), bare)
-                    : MslExpression::conditional(carry, bin("-", id("r"), id("d")), id("r"), bare));
-    MslExpr value = id("m");
+    let("q", MslExpression::call("cm_udiv" + std::to_string(bits), {id("n"), id("d")}, bare));
+    if (!divide) let("r", bin("-", id("n"), bin("*", id("q"), id("d"))));
+    MslExpr value = id(divide ? "q" : "r");
     if (is_signed) {
         // A quotient is negative when the signs differ; a remainder takes the
         // sign of the dividend.
@@ -1179,7 +1233,7 @@ MslFunction make_guarded_division_helper(const ir::Operation& operation) {
             divide ? MslExpression::binary("!=", negative("a"), negative("b"), MslType::boolean())
                    : negative("a");
         value = MslExpression::cast(
-            type, MslExpression::conditional(negate, bin("-", number("0"), id("m")), id("m"), bare));
+            type, MslExpression::conditional(negate, bin("-", zero, value), value, bare));
     }
     helper.statements.push_back(MslStatement::return_statement(value));
     return helper;
@@ -4582,11 +4636,18 @@ struct AstLowerer {
             return std::nullopt;
         }
         const MslExpr raw_pointer = expression_for(operation.operands.front());
+        // A raw integer address names device memory, as for an ordinary access;
+        // raw_address_refusal has excluded the alternatives.
         const MslAddressSpace space =
-            raw_pointer->type.kind == MslTypeKind::kPointer
-                ? raw_pointer->type.address_space
+            raw_pointer->type.kind == MslTypeKind::kPointer ? raw_pointer->type.address_space
+            : operation.operands.front().type == ir::Type::integer(64)
+                ? MslAddressSpace::kDevice
                 : lower_address_space(operation.operands.front().type.address_space);
-        if (space != MslAddressSpace::kDevice) {
+        // A generic `volatile` access may turn out to address shared memory,
+        // where a 4-byte one is a relaxed atomic as well.
+        const bool shared_word = space == MslAddressSpace::kThreadgroup &&
+                                 !operation.attributes.contains("lock_backed");
+        if (space != MslAddressSpace::kDevice && !shared_word) {
             fail(&operation, "scoped PTX load/store requires device memory");
             return std::nullopt;
         }
@@ -4609,7 +4670,7 @@ struct AstLowerer {
         const bool lock_backed = operation.attributes.contains("lock_backed");
         if (!lock_backed && (name == "load" || name == "store")) {
             const MslExpr pointer = MslExpression::cast(
-                MslType::pointer(atomic_uint, MslAddressSpace::kDevice), raw_pointer, true);
+                MslType::pointer(atomic_uint, space), raw_pointer, true);
             if (name == "load") {
                 return declare_result(operation, as_result(MslExpression::call(
                     "atomic_load_explicit", {pointer, relaxed}, u32)));
@@ -9888,12 +9949,14 @@ std::optional<std::string> raw_address_refusal(const ir::Module& module) {
     // only resurface as a raw integer through a 64-bit private load whose
     // result is an integer; without one, such stores are not escapes.
     const ir::Operation* private_cell_store = nullptr;
+    const ir::Operation* shared_store = nullptr;
     bool integer_private_reload = false;
     for (const ir::Function& function : module.functions) {
         for (const ir::BasicBlock& block : function.blocks) {
             for (const ir::Operation& operation : block.operations) {
                 const bool memory = operation.opcode == ir::OpCode::kLoad ||
-                                    operation.opcode == ir::OpCode::kStore;
+                                    operation.opcode == ir::OpCode::kStore ||
+                                    operation.attributes.contains("scoped_access");
                 if (memory && !operation.operands.empty() &&
                     operation.operands.front().type.kind == ir::TypeKind::kInteger && raw == nullptr) {
                     raw = &operation;
@@ -9904,6 +9967,15 @@ std::optional<std::string> raw_address_refusal(const ir::Module& module) {
                     operation.result_types.front().kind == ir::TypeKind::kInteger &&
                     operation.result_types.front().bit_width == 64)
                     integer_private_reload = true;
+                if (operation.opcode == ir::OpCode::kStore && shared_store == nullptr &&
+                    !is_private(operation.operands.front()) &&
+                    std::any_of(operation.operands.begin() + 1, operation.operands.end(),
+                                [](const ir::Operand& operand) {
+                                    return operand.type.is_pointer() &&
+                                           operand.type.address_space ==
+                                               ir::AddressSpace::kThreadgroup;
+                                }))
+                    shared_store = &operation;
                 if (operation.opcode == ir::OpCode::kStore && escape == nullptr &&
                     std::any_of(operation.operands.begin() + 1, operation.operands.end(), is_private)) {
                     if (is_private(operation.operands.front())) {
@@ -9920,6 +9992,12 @@ std::optional<std::string> raw_address_refusal(const ir::Module& module) {
         }
     }
     if (escape == nullptr && integer_private_reload) escape = private_cell_store;
+    // A shared-memory pointer kept in shared or device memory comes back as an
+    // integer too. One kept in private memory is typed or refused on import.
+    if (raw != nullptr && escape == nullptr && shared_store != nullptr)
+        return raw->location.str() + ": raw integer address in '" + raw_function->name +
+               "' may name shared memory: a shared-memory pointer is stored at " +
+               shared_store->location.str();
     if (raw == nullptr || escape == nullptr) return std::nullopt;
     return raw->location.str() + ": raw integer address in '" + raw_function->name +
            "' may name private memory: a private pointer becomes an integer at " +
@@ -11105,6 +11183,12 @@ LowerToMslResult lower_to_msl(const ir::Module& metal_module) {
     for (const std::string& builtin : guarded_bit_counts)
         for (MslFunction& helper : make_guarded_bit_count_helpers(builtin))
             result.ast.functions.push_back(std::move(helper));
+    if (!guarded_divisions.empty()) {
+        result.ast.functions.push_back(make_exact_division_helper(32));
+        if (std::any_of(guarded_divisions.begin(), guarded_divisions.end(),
+                        [](const auto& entry) { return entry.first.ends_with("64"); }))
+            result.ast.functions.push_back(make_exact_division_helper(64));
+    }
     for (auto& [name, helper] : guarded_divisions)
         result.ast.functions.push_back(std::move(helper));
     for (const std::string& helper : bit_op_helpers)

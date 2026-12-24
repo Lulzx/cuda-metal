@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 #include <utility>
 
 namespace cumetal::passes {
@@ -258,6 +259,17 @@ std::unordered_map<std::string, GlobalFormat> parse_initialized_b8_globals(
     return globals;
 }
 
+std::vector<std::string> register_names(std::string_view operand) {
+    std::vector<std::string> names;
+    for (std::size_t at = operand.find('%'); at != std::string_view::npos; at = operand.find('%', at + 1)) {
+        std::size_t end = at + 1;
+        while (end < operand.size() && (std::isalnum(static_cast<unsigned char>(operand[end])) ||
+                                        operand[end] == '_' || operand[end] == '$')) ++end;
+        names.emplace_back(operand.substr(at, end - at));
+    }
+    return names;
+}
+
 struct PackedArgument {
     std::size_t offset = 0;
     std::string value;
@@ -265,16 +277,20 @@ struct PackedArgument {
     int source_line = 0;
 };
 
-bool format_uses_argument(std::string_view format) {
+// Arguments a printf format consumes: one per conversion, one per `*`.
+std::size_t format_argument_count(std::string_view format) {
+    std::size_t count = 0;
     for (std::size_t i = 0; i < format.size(); ++i) {
         if (format[i] != '%') continue;
-        if (i + 1 < format.size() && format[i + 1] == '%') {
+        ++i;
+        while (i < format.size() && std::string_view("-+ #0123456789.*hlLqjzt").find(format[i]) !=
+                                        std::string_view::npos) {
+            count += format[i] == '*';
             ++i;
-            continue;
         }
-        return true;
+        count += i < format.size() && format[i] != '%';
     }
-    return false;
+    return count;
 }
 
 // Decode the ABI emitted by Clang for CUDA device printf:
@@ -292,7 +308,9 @@ std::optional<PrintfLowerResult> lower_clang_vprintf_abi(
     std::unordered_map<std::string, std::string> global_pointer;
     std::unordered_map<std::string, std::string> call_param_value;
     std::vector<PackedArgument> packed;
-    std::set<int> scaffold_lines;
+    // Address setup that may exist only for printf: line -> register it defines.
+    std::map<int, std::string> pointer_setup;
+    std::unordered_map<std::string, int> call_param_line;
     PrintfLowerResult result;
     std::map<std::string, std::uint32_t> format_ids;
     std::size_t printf_calls_seen = 0;
@@ -306,27 +324,27 @@ std::optional<PrintfLowerResult> lower_clang_vprintf_abi(
             const std::string src_reg = extract_register(operands[1]);
             if (!dest.empty() && operands[1].find("__local_depot") != std::string::npos) {
                 local_pointer[dest] = 0;
-                scaffold_lines.insert(instruction.line);
+                pointer_setup.emplace(instruction.line, dest);
             } else if (!dest.empty() && globals.contains(trim(operands[1]))) {
                 global_pointer[dest] = trim(operands[1]);
-                scaffold_lines.insert(instruction.line);
+                pointer_setup.emplace(instruction.line, dest);
             } else if (!dest.empty() && !src_reg.empty() && local_pointer.contains(src_reg)) {
                 local_pointer[dest] = local_pointer.at(src_reg);
-                scaffold_lines.insert(instruction.line);
+                pointer_setup.emplace(instruction.line, dest);
             }
         } else if (op.rfind("cvta.local", 0) == 0 && operands.size() == 2) {
             const std::string dest = extract_register(operands[0]);
             const std::string src = extract_register(operands[1]);
             if (!dest.empty() && local_pointer.contains(src)) {
                 local_pointer[dest] = local_pointer.at(src);
-                scaffold_lines.insert(instruction.line);
+                pointer_setup.emplace(instruction.line, dest);
             }
         } else if (op.rfind("cvta.global", 0) == 0 && operands.size() == 2) {
             const std::string dest = extract_register(operands[0]);
             const std::string src = extract_register(operands[1]);
             if (!dest.empty() && global_pointer.contains(src)) {
                 global_pointer[dest] = global_pointer.at(src);
-                scaffold_lines.insert(instruction.line);
+                pointer_setup.emplace(instruction.line, dest);
             }
         } else if (op == "add.u64" && operands.size() == 3) {
             const std::string dest = extract_register(operands[0]);
@@ -334,7 +352,7 @@ std::optional<PrintfLowerResult> lower_clang_vprintf_abi(
             auto offset = decimal_offset(operands[2]);
             if (!dest.empty() && offset && local_pointer.contains(base)) {
                 local_pointer[dest] = local_pointer.at(base) + *offset;
-                scaffold_lines.insert(instruction.line);
+                pointer_setup.emplace(instruction.line, dest);
             }
         } else if (op.rfind("st.local", 0) == 0 && operands.size() >= 2) {
             const auto address = parse_address(operands[0]);
@@ -378,19 +396,23 @@ std::optional<PrintfLowerResult> lower_clang_vprintf_abi(
                                       lane_bits,
                                       instruction.line});
                 }
-                scaffold_lines.insert(instruction.line);
             }
         } else if (op.rfind("st.param", 0) == 0 && operands.size() == 2) {
             const std::string param = bracket_contents(operands[0]);
             if (!param.empty()) {
                 call_param_value[param] = trim(operands[1]);
-                scaffold_lines.insert(instruction.line);
+                call_param_line[param] = instruction.line;
             }
         }
 
         if (op.rfind("call", 0) != 0) continue;
         const std::size_t callee_index = find_printf_callee_index(operands);
-        if (callee_index == operands.size()) continue;
+        if (callee_index == operands.size()) {
+            // Argument slots belong to one call; names are reused by the next.
+            call_param_value.clear();
+            call_param_line.clear();
+            continue;
+        }
         ++printf_calls_seen;
         if (callee_index + 1 >= operands.size()) return std::nullopt;
         const auto args = split_call_args(operands[callee_index + 1]);
@@ -400,6 +422,10 @@ std::optional<PrintfLowerResult> lower_clang_vprintf_abi(
         if (format_value == call_param_value.end() || tuple_value == call_param_value.end()) {
             return std::nullopt;
         }
+        // Only this call's own argument and tuple stores are scaffolding. Other
+        // calls and local variables in the function keep theirs.
+        std::set<int> scaffold_lines{call_param_line.at(trim(args[0])),
+                                     call_param_line.at(trim(args[1]))};
         if (trim(format_value->second) == "0") {
             std::uint32_t format_id = 0;
             const auto existing = format_ids.find("");
@@ -422,6 +448,8 @@ std::optional<PrintfLowerResult> lower_clang_vprintf_abi(
                                            scaffold_lines.end());
             result.calls.push_back(std::move(call));
             packed.clear();
+            call_param_value.clear();
+            call_param_line.clear();
             continue;
         }
         const std::string format_reg = extract_register(format_value->second);
@@ -436,7 +464,7 @@ std::optional<PrintfLowerResult> lower_clang_vprintf_abi(
 
         std::vector<PackedArgument> call_args;
         if (null_tuple) {
-            if (format_uses_argument(format_it->second.bytes)) return std::nullopt;
+            if (format_argument_count(format_it->second.bytes) != 0) return std::nullopt;
         } else {
             const std::size_t tuple_base = local_pointer.at(tuple_reg);
             for (const auto& arg : packed) {
@@ -445,6 +473,10 @@ std::optional<PrintfLowerResult> lower_clang_vprintf_abi(
             std::sort(call_args.begin(), call_args.end(), [](const auto& lhs, const auto& rhs) {
                 return lhs.offset < rhs.offset;
             });
+            // Locals may follow the tuple in the same depot.
+            if (!format_it->second.truncated)
+                call_args.resize(std::min(call_args.size(),
+                                          format_argument_count(format_it->second.bytes)));
             if (call_args.empty()) return std::nullopt;
             // Each argument sits at its natural alignment within the tuple, so
             // a 64-bit value after an odd number of 32-bit values follows four
@@ -455,6 +487,7 @@ std::optional<PrintfLowerResult> lower_clang_vprintf_abi(
                 expected_offset = (expected_offset + alignment - 1) / alignment * alignment;
                 if (arg.offset != expected_offset) return std::nullopt;
                 expected_offset += alignment;
+                scaffold_lines.insert(arg.source_line);
             }
         }
 
@@ -491,9 +524,39 @@ std::optional<PrintfLowerResult> lower_clang_vprintf_abi(
         call.abi_scaffold_lines.assign(scaffold_lines.begin(), scaffold_lines.end());
         result.calls.push_back(std::move(call));
         packed.clear();
+        call_param_value.clear();
+        call_param_line.clear();
     }
 
     if (printf_calls_seen == 0 || result.calls.size() != printf_calls_seen) return std::nullopt;
+
+    // Address setup is scaffolding only while nothing else reads its register.
+    std::set<int> call_lines;
+    std::multiset<std::string> kept_reads;
+    for (const auto& call : result.calls) {
+        call_lines.insert(call.source_line);
+        call_lines.insert(call.abi_scaffold_lines.begin(), call.abi_scaffold_lines.end());
+        for (const auto& argument : call.arguments)
+            for (auto& name : register_names(argument)) kept_reads.insert(std::move(name));
+    }
+    for (const auto& instruction : entry.instructions) {
+        if (call_lines.contains(instruction.line) || pointer_setup.contains(instruction.line)) continue;
+        for (const auto& operand : instruction.operands)
+            for (auto& name : register_names(operand)) kept_reads.insert(std::move(name));
+    }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (const auto& instruction : entry.instructions) {
+            const auto setup = pointer_setup.find(instruction.line);
+            if (setup == pointer_setup.end() || !kept_reads.contains(setup->second)) continue;
+            for (const auto& operand : instruction.operands)
+                for (auto& name : register_names(operand)) kept_reads.insert(std::move(name));
+            pointer_setup.erase(setup);
+            changed = true;
+        }
+    }
+    for (auto& call : result.calls)
+        for (const auto& [line, name] : pointer_setup) call.abi_scaffold_lines.push_back(line);
     result.ok = true;
     return result;
 }

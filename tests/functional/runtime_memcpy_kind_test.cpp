@@ -115,6 +115,34 @@ int main() {
         return 1;
     }
 
+    // An empty copy may name the end of an allocation, which belongs to none;
+    // a nonempty copy still needs device pointers.
+    {
+        void* end_a = static_cast<char*>(dev_a) + bytes;
+        void* end_b = static_cast<char*>(dev_b) + bytes;
+        void* host_end = host_out.data() + host_out.size();
+        const struct { void* dst; const void* src; cudaMemcpyKind kind; } ends[] = {
+            {end_a, end_b, cudaMemcpyDeviceToDevice},
+            {end_a, host_end, cudaMemcpyHostToDevice},
+            {host_end, end_b, cudaMemcpyDeviceToHost},
+            {end_a, end_b, cudaMemcpyDefault},
+        };
+        for (const auto& copy : ends) {
+            if (cudaMemcpy(copy.dst, copy.src, 0, copy.kind) != cudaSuccess ||
+                cudaMemcpyAsync(copy.dst, copy.src, 0, copy.kind, nullptr) != cudaSuccess) {
+                std::fprintf(stderr, "FAIL: empty copy at the end of an allocation (kind %d)\n",
+                             static_cast<int>(copy.kind));
+                return 1;
+            }
+        }
+        if (cudaMemcpy(host_out.data(), host_src.data(), 1, cudaMemcpyDeviceToDevice) !=
+                cudaErrorInvalidDevicePointer ||
+            cudaMemcpy(dev_a, dev_b, 0, static_cast<cudaMemcpyKind>(99)) == cudaSuccess) {
+            std::fprintf(stderr, "FAIL: invalid copy accepted\n");
+            return 1;
+        }
+    }
+
     if (cudaFree(dev_a) != cudaSuccess || cudaFree(dev_b) != cudaSuccess) {
         std::fprintf(stderr, "FAIL: cudaFree failed\n");
         return 1;

@@ -22,6 +22,11 @@ expect_transition run-unverified pass evidence-update
 expect_transition run-unverified run-fail evidence-update
 expect_transition run-unverified no-lowering evidence-update
 expect_transition compile-fail run-fail unsupported-drift
+expect_transition may-hang pass match
+expect_transition may-hang gpu-hang match
+expect_transition may-hang run-fail regression
+expect_transition may-hang compile-fail regression
+expect_transition pass gpu-hang regression
 
 MANIFEST="${SCRIPT_DIR}/cuda_samples_sweep_manifest.txt"
 KNOWN_GAPS="${SCRIPT_DIR}/../../docs/known-gaps/verification.md"

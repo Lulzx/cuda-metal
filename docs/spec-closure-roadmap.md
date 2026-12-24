@@ -10,7 +10,7 @@ compatibility claim. Implemented surfaces and detailed limitations remain in
 
 <!-- cw:block roadmap.evidence_boundary -->
 - The manifest-driven NVIDIA sample gate contains 83 enrolled headless samples,
-  all currently classified `pass` as of 2026-08-30. The authoritative inputs are
+  all but `UnifiedMemoryPerf` classified `pass` as of 2026-12-24. The authoritative inputs are
   `tests/cuda_projects/cuda_samples_sweep_manifest.txt` and
   `conformance_cuda_samples_sweep`. This proves only that enrolled snapshot and
   does not establish general CUDA compatibility or replace the separate fixed
@@ -33,9 +33,9 @@ compatibility claim. Implemented surfaces and detailed limitations remain in
   specializations disabled. Native ABI v3 carries kernel, symbol, and device
   `printf` metadata and performs no first-launch PTX JIT. This closes the
   reviewed numerical corpus, not the residual language combinations in P1.
-- The manifest still contains 83 enrolled headless samples and the 2026-11-22
-  rerun passes 81/83. The two dynamic-parallelism samples no longer lower with
-  Homebrew LLVM 23. `conjugateGradientMultiBlockCG` now uses a
+- The manifest still contains 83 enrolled headless samples and the 2026-12-24
+  rerun passes 82/83. That includes the two dynamic-parallelism samples, which had
+  not lowered since Homebrew LLVM 23. `conjugateGradientMultiBlockCG` now uses a
   guaranteed-progress occupancy-derived cooperative grid and must satisfy its
   independent host equation error, while the PhysX friction, stacked, and
   triangle-mesh comparisons pass with aggregate PTX ABI sizes preserved in

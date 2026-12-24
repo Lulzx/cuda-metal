@@ -577,7 +577,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--build-dir", type=Path, default=ROOT / "build")
     parser.add_argument("--work-dir", type=Path, help="keep failing programs here")
-    parser.add_argument("--seeds", default="0:8", help="FIRST:LAST (exclusive) or a single seed")
+    parser.add_argument("--seeds", default="0:8",
+                        help="comma list of FIRST:LAST (exclusive) ranges and single seeds")
     parser.add_argument("--kernels", type=int, default=12, help="kernels per seed")
     parser.add_argument("--paths", default="native,typed", help="comma list of native, typed, legacy")
     parser.add_argument("--jobs", type=int, default=4)
@@ -586,8 +587,10 @@ def main() -> int:
     parser.add_argument("--keep", action="store_true", help="keep passing programs too")
     parser.add_argument("--print-program", action="store_true", help="print the program for one seed and exit")
     args = parser.parse_args()
-    first, _, last = args.seeds.partition(":")
-    seeds = range(int(first), int(last) if last else int(first) + 1)
+    seeds = []
+    for item in args.seeds.split(","):
+        first, _, last = item.partition(":")
+        seeds += range(int(first), int(last) if last else int(first) + 1)
     if args.print_program:
         print(program(seeds[0], args.kernels))
         return 0

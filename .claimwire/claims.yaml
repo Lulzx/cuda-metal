@@ -95,12 +95,9 @@ claims:
     format: "{:.2f}"
 
 assertions:
-  # Every enrolled sample passes except the two dynamic-parallelism samples
-  # (cdpQuadtree, cdpAdvancedQuicksort), which stopped lowering with Homebrew
-  # LLVM 23 and are recorded as no-lowering until the device-runtime path is
-  # fixed. Raise this back to all-pass when they return.
+  # Every enrolled sample passes except UnifiedMemoryPerf (`may-hang`).
   check.samples_all_pass:
-    expr: "samples.total - samples.pass <= 2"
+    expr: "samples.total - samples.pass <= 1"
   check.samples_no_waivers:
     expr: "samples.waive == 0"
   # Docs quote the recorded 185/185 Phase 4 run as covering the current manifest.

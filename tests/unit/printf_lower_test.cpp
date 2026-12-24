@@ -1,6 +1,7 @@
 #include "cumetal/passes/printf_lower.h"
 #include "cumetal/ptx/parser.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -206,7 +207,7 @@ int main() {
     const std::string clang_abi_ptx = R"PTX(
 .version 7.0
 .target sm_80
-.global .align 1 .b8 _$_str[8] = {120, 61, 37, 100, 10, 0, 0, 0};
+.global .align 1 .b8 _$_str[8] = {120, 61, 37, 100, 37, 100, 10, 0};
 .visible .entry clang_printf(.param .u32 value) {
     .local .align 8 .b8 __local_depot0[16];
     mov.b64 %SPL, __local_depot0;
@@ -234,7 +235,7 @@ int main() {
     if (!expect(clang_lowered.ok && clang_lowered.calls.size() == 1,
                 "Clang vprintf ABI call lowers")) return 1;
     if (!expect(clang_lowered.formats.size() == 1 &&
-                    clang_lowered.formats[0].token == "x=%d\n" &&
+                    clang_lowered.formats[0].token == "x=%d%d\n" &&
                     clang_lowered.formats[0].literal,
                 "initialized global format bytes become a literal format")) return 1;
     if (!expect(clang_lowered.calls[0].arguments.size() == 2 &&
@@ -304,7 +305,7 @@ int main() {
     const std::string padded_template = R"PTX(
 .version 7.0
 .target sm_80
-.global .align 1 .b8 _$_str[8] = {120, 61, 37, 100, 10, 0, 0, 0};
+.global .align 1 .b8 _$_str[8] = {37, 100, 37, 108, 100, 10, 0, 0};
 .visible .entry clang_printf(.param .u32 value) {
     .local .align 8 .b8 __local_depot0[24];
     mov.b64 %SPL, __local_depot0;
@@ -341,6 +342,60 @@ int main() {
                   gapped.calls[0].arguments.size() == 2 &&
                   gapped.calls[0].argument_bits == std::vector<int>{32, 64}),
                 "a tuple gap larger than alignment padding is not decoded as arguments")) return 1;
+
+    // Only printf's own stores are scaffolding: the other call's argument and
+    // the local variable beside the tuple are still needed.
+    const std::string shared_function = R"PTX(
+.version 8.0
+.target sm_90
+.global .align 1 .b8 _$_str[4] = {37, 100, 10, 0};
+.visible .entry k() {
+    .local .align 8 .b8 __local_depot0[16];
+    .reg .b64 %SP;
+    .reg .b64 %SPL;
+    mov.b64 %SPL, __local_depot0;
+    cvta.local.u64 %SP, %SPL;
+    add.u64 %rd1, %SP, 0;
+    add.u64 %rd2, %SPL, 0;
+    add.u64 %rd5, %SPL, 8;
+    st.local.b32 [%rd5], %r7;
+    st.param.b32 [param0], %r8;
+    call.uni (retval0), helper, (param0);
+    st.local.b32 [%rd2], %r1;
+    st.param.b64 [param1], %rd1;
+    mov.b64 %rd3, _$_str;
+    cvta.global.u64 %rd4, %rd3;
+    st.param.b64 [param0], %rd4;
+    call.uni (retval0), vprintf, (param0, param1);
+    ld.local.b32 %r9, [%rd5];
+    st.param.b32 [param0], %r9;
+    call.uni (retval0), helper, (param0);
+    ret;
+}
+)PTX";
+    const auto shared_parsed = cumetal::ptx::parse_ptx(shared_function);
+    cumetal::passes::PrintfLowerOptions shared_options;
+    shared_options.ptx_source = shared_function;
+    const auto& shared_entry = shared_parsed.module.entries[0];
+    const auto shared = cumetal::passes::lower_printf_calls(shared_entry, shared_options);
+    if (!expect(shared.ok && shared.calls.size() == 1 && shared.calls[0].arguments.size() == 1 &&
+                    shared.calls[0].arguments[0] == "%r1",
+                "printf beside another call decodes its own argument")) return 1;
+    const auto& scaffold = shared.calls[0].abi_scaffold_lines;
+    int tuple_stores = 0;
+    for (const auto& instruction : shared_entry.instructions) {
+        const bool skipped =
+            std::find(scaffold.begin(), scaffold.end(), instruction.line) != scaffold.end();
+        const auto mentions = [&](const char* text) {
+            for (const auto& operand : instruction.operands)
+                if (operand.find(text) != std::string::npos) return true;
+            return false;
+        };
+        if ((mentions("%rd5") || mentions("%r8") || mentions("%r9")) && skipped)
+            return expect(false, "another call's argument or a local variable was dropped") ? 0 : 1;
+        tuple_stores += skipped && instruction.opcode.rfind("st.", 0) == 0;
+    }
+    if (!expect(tuple_stores == 3, "printf's tuple and two argument stores are scaffolding")) return 1;
 
     std::printf("PASS: printf lower unit tests\n");
     return 0;

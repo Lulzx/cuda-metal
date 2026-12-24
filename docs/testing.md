@@ -220,7 +220,8 @@ skips from the calculation.
 `functional_differential_fuzz` generates random integer kernels, runs each on
 the GPU through the direct `.cu`, typed PTX and legacy PTX paths, and compares
 the results with the same source compiled for the CPU. CTest runs a fixed, small
-seed range. Try more seeds after changing a compiler path:
+seed range, and `functional_differential_fuzz_regressions` repeats seeds that once
+failed. Try more seeds after changing a compiler path:
 
 ```bash
 python3 tests/fuzz/cuda_diff_fuzz.py --build-dir build --seeds 1000:1100
@@ -244,8 +245,8 @@ Its expected outcomes live in
 most enrolled samples are present, rejects regressions from `pass` or `waive`,
 and also rejects an unsupported classification that starts succeeding. Keep
 compile/link-only results as `run-unverified`; they are not runtime evidence.
-The 2026-08-29 snapshot is 83 pass, 0 waive, and 0 without a passing runtime
-result. See [known gaps](known-gaps.md) for the implementation details.
+`may-hang` accepts a pass or Apple's GPU hang error and rejects anything else.
+The 2026-12-24 snapshot is 82 pass, 0 waive, and 1 `may-hang`. See [known gaps](known-gaps.md) for the implementation details.
 
 Notes:
 - `conformance_phase4_functional` now prints per-test progress (`[i/N]`) and applies a per-test timeout.

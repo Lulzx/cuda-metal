@@ -266,7 +266,11 @@ classify_sample() {
         return
     fi
     if (( status != 0 )); then
-        echo "run-fail"
+        if grep -q "Caused GPU Hang Error" <<<"${run_output}"; then
+            echo "gpu-hang"
+        else
+            echo "run-fail"
+        fi
         return
     fi
     if grep -Eq 'Test failed|Result = FAIL|FAILED|FAILURE|ERROR!' <<<"${run_output}"; then
@@ -285,7 +289,7 @@ echo
 while read -r expected rel; do
     [[ -z "${expected}" || "${expected}" == \#* ]] && continue
     total+=1
-    [[ "${expected}" == "pass" || "${expected}" == "waive" ]] && gated_total+=1
+    [[ "${expected}" == "pass" || "${expected}" == "waive" || "${expected}" == "may-hang" ]] && gated_total+=1
     actual="$(classify_sample "${rel}")"
 
     if [[ "${actual}" == "absent" ]]; then
@@ -293,8 +297,8 @@ while read -r expected rel; do
         continue
     fi
     present+=1
-    [[ "${expected}" == "pass" || "${expected}" == "waive" ]] && gated_present+=1
-    if [[ "${actual}" == "${expected}" ]]; then
+    [[ "${expected}" == "pass" || "${expected}" == "waive" || "${expected}" == "may-hang" ]] && gated_present+=1
+    if [[ "$(cumetal_sweep_transition "${expected}" "${actual}")" == "match" ]]; then
         matched+=1
         printf '  %-12s %-58s\n' "${actual}" "${rel}"
         continue

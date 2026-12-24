@@ -1,10 +1,11 @@
 // Integer division whose dividend is a compile-time constant, and comparisons
 // and shifts whose constants print as signed literals.
 //
-// Apple's GPU compiler evaluates an unsigned 32-bit division through float.
-// When it can fold the dividend to a constant in [0xffffff80, 0xffffffff] the
-// value rounds up to 2^32 and the quotient is wrong: 0xffffffffu / 3u came back
-// as 0xd555557e. A 64-bit division it can narrow to 32 bits fails the same way.
+// Apple's GPU compiler evaluates a 32-bit division through float. When it folds
+// the dividend to a constant it trusts the rounded value and the quotient is
+// wrong: 0xffffffffu / 3u came back as 0xd555557e and, with both sides folded
+// late, 0xef6cbfc5u / 3u as 0x4fceeac4. A signed division, and a 64-bit one it
+// can narrow to 32 bits, fail the same way.
 // Every quotient and remainder here is checked against the host.
 #include <cuda_runtime.h>
 
@@ -15,6 +16,20 @@ constexpr int kCount = 1024;
 
 template <typename T>
 __host__ __device__ __attribute__((noinline)) T quotient(T a, T b) { return a / b; }
+
+template <typename T>
+__host__ __device__ __attribute__((noinline)) T remainder_of(T a, T b) { return a % b; }
+
+// A constant that only Metal's compiler folds: Clang keeps the call.
+__host__ __device__ __attribute__((noinline)) uint32_t reversed(uint32_t x) {
+#ifdef __CUDA_ARCH__
+    return __brev(x);
+#else
+    uint32_t r = 0;
+    for (int i = 0; i < 32; ++i) r |= (x >> i & 1u) << (31 - i);
+    return r;
+#endif
+}
 
 template <int Case>
 __host__ __device__ uint64_t evaluate(uint32_t y) {
@@ -46,6 +61,17 @@ __host__ __device__ uint64_t evaluate(uint32_t y) {
         case 18: return uint16_t(y) == uint16_t(0xfffb) ? 1u : uint16_t(y) / uint16_t(0xfffb);
         // A shift has the type of its left side, whatever the count is.
         case 19: return (0xffffffffu >> (y & 31u)) ^ uint32_t(int32_t(-77) >> (y & 31u));
+        // Both sides constant, but only once Metal has inlined the calls.
+        case 20: return quotient<uint32_t>(reversed(0xa3fd36f7u), reversed(0xc0000000u));   // 0xef6cbfc5 / 3
+        case 21: return remainder_of<uint32_t>(reversed(0xa3fd36f7u), reversed(0xc0000000u));
+        case 22: return uint64_t(int64_t(quotient<int32_t>(int32_t(reversed(0x1434d995u)),  // 0xa99b2c28 / 9
+                                                           int32_t(reversed(0x90000000u)))));
+        case 23: return uint64_t(int64_t(remainder_of<int32_t>(int32_t(reversed(0x1434d995u)),
+                                                               int32_t(reversed(0x90000000u)))));
+        case 24: return quotient<uint64_t>(reversed(0xfeffffffu), reversed(0xe0000000u));   // 0xffffff7f / 7
+        case 25: return uint64_t(remainder_of<int64_t>(
+            int64_t(quotient<uint64_t>(0x8000000000000000ull, 0x7fffffffull)), int64_t(reversed(0x80000000u))));
+        case 26: return uint64_t(quotient<int64_t>(-int64_t(reversed(0xfeffffffu)), int64_t(reversed(0xe0000000u))));
         default: return 0x8000000000000000ull % uint64_t(odd);
     }
 }
@@ -97,7 +123,7 @@ int main() {
     cudaMalloc(&in, sizeof host);
     cudaMalloc(&out, kCount * sizeof(uint64_t));
     cudaMemcpy(in, host, sizeof host, cudaMemcpyHostToDevice);
-    const int failures = check_all<20>(host, in, out);
+    const int failures = check_all<27>(host, in, out);
     if (failures != 0) return 1;
     std::printf("PASS: constant dividends on Apple GPU\n");
     return 0;

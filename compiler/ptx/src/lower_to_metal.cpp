@@ -1532,6 +1532,14 @@ bool is_printf_call(const std::vector<std::string>& operands) {
     return false;
 }
 
+// A module symbol, whose address the direct Metal emitter cannot name because it
+// declares no globals. Such kernels are left to the LLVM path.
+bool is_symbol_name(std::string_view operand) {
+    return !operand.empty() &&
+           (operand[0] == '_' || operand[0] == '$' ||
+            std::isalpha(static_cast<unsigned char>(operand[0])) != 0);
+}
+
 // Emit inline Metal code to write a printf record to the ring buffer.
 // args_and_types is a list of (resolved_metal_expr, metal_type) pairs.
 void emit_printf_record(std::ostringstream& metal,
@@ -3293,6 +3301,7 @@ std::string emit_metal_source_generic(const std::string& entry_name,
         }
         if (root == "mov" && ops.size() == 2) {
             if (!all_sources_defined(ops, 1)) return {};
+            if (resolve(ops[1]) == ops[1] && is_symbol_name(ops[1])) return {};
             const std::string dest = get_reg(ops[0]);
             const std::string type = instruction_value_type(op, dest);
             // mov.b32/b64 copies bits. NVCC moves a float into an integer
@@ -3352,6 +3361,7 @@ std::string emit_metal_source_generic(const std::string& entry_name,
                 std::vector<std::pair<std::string, std::string>> args_and_types;
                 for (const auto& arg_token : pc.arguments) {
                     const std::string r = get_reg(arg_token);
+                    if (r.empty() && is_symbol_name(arg_token)) return {};
                     const auto info = reg.find(r);
                     const bool parameter_pointer =
                         info != reg.end() && info->second.kind == RegKind::ParamPtr;

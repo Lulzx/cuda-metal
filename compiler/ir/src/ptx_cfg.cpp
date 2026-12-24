@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstdint>
 #include <cctype>
 #include <map>
 #include <regex>
@@ -1605,6 +1606,108 @@ struct GuardedPaths {
 };
 
 }  // namespace
+
+bool unreachable_exit(const std::vector<RawBlock>& blocks, std::size_t target) {
+    const RawBlock& exit_block = blocks[target];
+    if (exit_block.instructions.size() != 1 || exit_block.instructions.front()->opcode != "exit" ||
+        !exit_block.instructions.front()->predicate.empty())
+        return false;
+
+    // The only path into the block, nearest predecessor first, and the value
+    // each conditional branch on it must have seen.
+    struct Position { std::size_t depth = 0, index = 0; };
+    struct Edge { std::string predicate; bool value = false; std::size_t depth = 0; };
+    std::vector<std::size_t> path;
+    std::vector<Edge> edges;
+    for (std::size_t block = target; blocks[block].predecessors.size() == 1;) {
+        const std::size_t previous = blocks[block].predecessors.front();
+        if (previous == target || std::find(path.begin(), path.end(), previous) != path.end()) break;
+        const RawBlock& source = blocks[previous];
+        if (source.successors.size() == 2 && !source.instructions.empty() &&
+            is_conditional_branch(*source.instructions.back())) {
+            const auto [name, inverted] = normalized_predicate(source.instructions.back()->predicate);
+            edges.push_back({name, (source.successors.front() == block) != inverted, path.size()});
+        }
+        path.push_back(previous);
+        block = previous;
+    }
+    if (edges.empty()) return false;
+
+    // Registers written once in the function, on the path. A path block runs
+    // once between that write and the exit, so the value cannot change.
+    std::unordered_map<std::string, std::size_t> writes;
+    std::unordered_map<std::string, std::pair<const Instruction*, Position>> definitions;
+    for (std::size_t block = 0; block < blocks.size(); ++block) {
+        const auto on_path = std::find(path.begin(), path.end(), block);
+        for (std::size_t i = 0; i < blocks[block].instructions.size(); ++i) {
+            const Instruction* instruction = blocks[block].instructions[i];
+            for (const std::string& name : destination_registers(*instruction)) {
+                ++writes[name];
+                if (on_path != path.end())
+                    definitions[name] = {instruction,
+                                         {static_cast<std::size_t>(on_path - path.begin()), i}};
+            }
+        }
+    }
+    const auto definition = [&](const std::string& name) -> const std::pair<const Instruction*, Position>* {
+        const auto found = definitions.find(name);
+        return found != definitions.end() && writes.at(name) == 1 &&
+                       found->second.first->predicate.empty()
+                   ? &found->second : nullptr;
+    };
+    const auto immediate = [](std::string_view text) -> std::optional<std::int64_t> {
+        std::int64_t value = 0;
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (parsed.ec != std::errc() || parsed.ptr != text.data() + text.size()) return std::nullopt;
+        return value;
+    };
+
+    constexpr std::int64_t kMaxMask = 255;
+    std::unordered_map<std::string, std::vector<bool>> possible;
+    for (const Edge& edge : edges) {
+        const auto* compare = definition(edge.predicate);
+        if (compare == nullptr || compare->second.depth < edge.depth) continue;
+        const Instruction& setp = *compare->first;
+        const std::string_view opcode = setp.opcode;
+        if (!opcode.starts_with("setp.") || setp.operands.size() != 3) continue;
+        const std::size_t dot = opcode.find('.', 5);
+        if (dot == std::string_view::npos) continue;
+        const std::string_view relation = opcode.substr(5, dot - 5);
+        const std::string_view type = opcode.substr(dot + 1);
+        if (type != "b32" && type != "u32" && type != "s32") continue;
+        const std::string selector = trim(setp.operands[1]);
+        const auto bound = immediate(trim(setp.operands[2]));
+        // A selector is at most 255, so signed and unsigned orders agree for
+        // any bound that is nonnegative in both.
+        if (!bound || *bound < 0 || *bound > INT32_MAX) continue;
+        const auto* mask = definition(selector);
+        if (mask == nullptr || mask->first->opcode != "and.b32" || mask->first->operands.size() != 3)
+            continue;
+        const Position& written = mask->second;
+        const Position& read = compare->second;
+        if (written.depth < read.depth || (written.depth == read.depth && written.index >= read.index))
+            continue;
+        const auto bits = immediate(trim(mask->first->operands[2]));
+        if (!bits || *bits < 0 || *bits > kMaxMask) continue;
+        auto& values = possible.try_emplace(selector).first->second;
+        if (values.empty())
+            for (std::int64_t value = 0; value <= *bits; ++value)
+                values.push_back((value & ~*bits) == 0);
+        for (std::int64_t value = 0; value <= *bits; ++value) {
+            bool holds = false;
+            if (relation == "eq") holds = value == *bound;
+            else if (relation == "ne") holds = value != *bound;
+            else if (relation == "lt" || relation == "lo") holds = value < *bound;
+            else if (relation == "le" || relation == "ls") holds = value <= *bound;
+            else if (relation == "gt" || relation == "hi") holds = value > *bound;
+            else if (relation == "ge" || relation == "hs") holds = value >= *bound;
+            else break;
+            if (holds != edge.value) values[static_cast<std::size_t>(value)] = false;
+        }
+        if (std::none_of(values.begin(), values.end(), [](bool value) { return value; })) return true;
+    }
+    return false;
+}
 
 void remove_unreachable_blocks(std::vector<RawBlock>& blocks) {
     // Once every incoming edge was specialized, the original join can become

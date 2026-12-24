@@ -3007,6 +3007,92 @@ $L_done:
                     "lop3 with a register table is refused, not guessed")) return 1;
     }
 
+    {
+        // A loop body may be placed before the block that computes its address.
+        // The load used to fall back to device memory and read a thread's own
+        // array at a private offset.
+        const std::string early_ptx = R"PTX(.version 7.0
+.target sm_80
+.address_size 64
+.visible .entry k(.param .u64 k_out, .param .u32 k_n)
+{
+    .local .align 4 .b8 __local_depot0[16];
+    .reg .pred %p<3>;
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<12>;
+    ld.param.u64 %rd1, [k_out];
+    cvta.to.global.u64 %rd2, %rd1;
+    ld.param.u32 %r1, [k_n];
+    mov.b64 %rd3, __local_depot0;
+    st.local.b32 [%rd3], %r1;
+    mov.b32 %r2, 0;
+    mov.b32 %r3, 0;
+    bra.uni $L_head;
+$L_body:
+    ld.b32 %r4, [%rd6];
+    ld.b32 %r7, [%rd7];
+    add.s32 %r3, %r4, %r7;
+    add.s32 %r2, %r2, 1;
+    setp.eq.s32 %p1, %r2, 4;
+    @%p1 bra $L_done;
+$L_head:
+    and.b32 %r5, %r2, 3;
+    mul.wide.u32 %rd5, %r5, 4;
+    add.s64 %rd6, %rd3, %rd5;
+    add.s64 %rd7, %rd2, %rd5;
+    bra.uni $L_body;
+$L_done:
+    st.global.b32 [%rd2], %r3;
+    ret;
+}
+)PTX";
+        cumetal::ptx::LowerToLlvmOptions early_options;
+        early_options.entry_name = "k";
+        early_options.strict = true;
+        const auto early = cumetal::ptx::lower_ptx_to_llvm_ir(early_ptx, early_options);
+        if (!expect(early.ok, "a load placed before its address lowers")) return 1;
+        const auto loads = [&](const char* type) {
+            int count = 0;
+            for (std::size_t at = early.llvm_ir.find(type); at != std::string::npos;
+                 at = early.llvm_ir.find(type, at + 1)) ++count;
+            return count;
+        };
+        if (!expect(loads("load i32, i32 addrspace(1)*") == 1,
+                    "only the device pointer is read as device memory")) return 1;
+    }
+
+    {
+        // A register divisor uses the exact helper, kept a call because its
+        // body can crash Apple's back end when inlined.
+        const auto divide = [](const std::string& divisor) {
+            cumetal::ptx::LowerToLlvmOptions options;
+            options.entry_name = "k";
+            options.strict = true;
+            return cumetal::ptx::lower_ptx_to_llvm_ir(R"PTX(.version 7.0
+.target sm_80
+.address_size 64
+.visible .entry k(.param .u64 k_out, .param .u32 k_n)
+{
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<3>;
+    ld.param.u64 %rd1, [k_out];
+    cvta.to.global.u64 %rd2, %rd1;
+    ld.param.u32 %r1, [k_n];
+    div.u32 %r2, -1, )PTX" + divisor + R"PTX(;
+    st.global.b32 [%rd2], %r2;
+    ret;
+}
+)PTX", options);
+        };
+        const auto exact = divide("%r1"), literal = divide("3");
+        if (!expect(exact.ok && contains(exact.llvm_ir, "call i32 @cm_udiv32(") &&
+                        contains(exact.llvm_ir, "@cm_udiv32(i32 %n, i32 %d) noinline") &&
+                        !contains(exact.llvm_ir, "udiv i32"),
+                    "a division by a register calls the exact helper")) return 1;
+        if (!expect(literal.ok && !contains(literal.llvm_ir, "@cm_udiv32"),
+                    "a division by a constant stays direct")) return 1;
+    }
+
     std::printf("PASS: ptx lower-to-llvm unit tests\n");
     return 0;
 }

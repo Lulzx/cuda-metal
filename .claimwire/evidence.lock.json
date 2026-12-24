@@ -14,10 +14,10 @@
     "cumetal.samples_sweep": {
       "epochs": {
         "current": {
-          "run_id": "samples_sweep-17a04a88",
-          "git_commit": "7eef97b",
+          "run_id": "samples_sweep-0800aefa",
+          "git_commit": "1726acc",
           "git_dirty": true,
-          "input_set_digest": "blake3:17a04a883ed553b31e8df630f948303ea7c05950524658e7d9e846bb405b44ca"
+          "input_set_digest": "blake3:0800aefa201a9642d690f6f3a8468db953ab903e0370706c8ef0115b070a72d8"
         }
       }
     },
@@ -270,7 +270,7 @@
       "epoch": "current"
     },
     "samples.pass": {
-      "value": 81,
+      "value": 82,
       "unit": "count",
       "epoch": "current"
     },
@@ -570,8 +570,8 @@
       "context_digest": "blake3:5cd9bb2bfc3536c8724bb1b2d4637d56d7b1ace200553c463849fb69eeb77418"
     },
     "docs/known-gaps/verification.md::block:known_gaps_verification.denominator#2": {
-      "rendered": "manifest has 83 enrolled headless samples; 81 pass.",
-      "rendered_digest": "blake3:91ed883907a1f806e418e386895d6382cb171c7d626136705ac8276ac560d28b",
+      "rendered": "manifest has 83 enrolled headless samples; 82 pass.",
+      "rendered_digest": "blake3:bc252b2a3dcf4ab3e34b608c81d217daf7496057e131b85c051a10b05d16db46",
       "context_digest": "blake3:b85c30ec313037754e76c7589570c03ee07c94b54474370b6fb66effd24e75e9"
     },
     "docs/known-gaps/verification.md::block:known_gaps_verification.lammps#0": {
@@ -775,13 +775,13 @@
       "context_digest": "blake3:068f2ca4e353b5ec3c4d748ebc775f893d6dcb97e5a10b950632daf8201eee97"
     },
     "docs/spec-closure-roadmap.md::block:roadmap.evidence_boundary#8": {
-      "rendered": "rerun passes 81/83.",
-      "rendered_digest": "blake3:4b87c0924f199ef97a87c64897c162346bff61424ab6630e79fe0a75c238b0ed",
+      "rendered": "rerun passes 82/83.",
+      "rendered_digest": "blake3:0320232191a606e8f8dd0b57896e506d054145d1e86a092294eae5689a3492d0",
       "context_digest": "blake3:f6c5cdafab1b906337e8fc48cf7b71cc068d128f3a779a0085e486252c88278d"
     },
     "docs/status.md::block:status.snapshot#0": {
-      "rendered": "`cuda-samples`: **81/83 pass**",
-      "rendered_digest": "blake3:45f515634ddba5a3e2bbf73d2a23067e9c8188cadfd05f54971f92293a67f38d",
+      "rendered": "`cuda-samples`: **82/83 pass**",
+      "rendered_digest": "blake3:ff1cf6f74c04ebbb79de343e99d3910b87a65227d70109a2311417d7ec09f318",
       "context_digest": "blake3:58314b1865745b3cdaa5a7c28ed1b49e37ae18ddf45d077120468a14495cf689"
     },
     "docs/status.md::block:status.snapshot#1": {

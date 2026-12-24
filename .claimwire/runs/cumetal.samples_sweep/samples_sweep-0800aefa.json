@@ -1,0 +1,23 @@
+{
+  "schema": "claimwire-run/v1",
+  "run_id": "samples_sweep-0800aefa",
+  "producer": "cumetal.samples_sweep",
+  "timestamp": "2026-12-24T07:36:01Z",
+  "git_commit": "1726acc",
+  "git_dirty": true,
+  "hardware": "Apple M4 Pro",
+  "command": [
+    "scripts/claimwire_evidence.py",
+    "samples-sweep"
+  ],
+  "input_set_digest": "blake3:0800aefa201a9642d690f6f3a8468db953ab903e0370706c8ef0115b070a72d8",
+  "input_files": {
+    "scripts/claimwire_evidence.py": "blake3:2387a416e05adf0378063adc7f5d0df8c4553765157ed2ec4ad082fe19fb187e",
+    "tests/cuda_projects/cuda_samples_sweep_manifest.txt": "blake3:c34f43ec3841ae8b0ae875e6378784b66b81493eafbf72b6e1f734e807002bc7"
+  },
+  "scalars": {
+    "total": 83.0,
+    "pass": 82.0,
+    "waive": 0.0
+  }
+}
