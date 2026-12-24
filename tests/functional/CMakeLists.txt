@@ -393,6 +393,28 @@ add_executable(cumetal_driver_kernel_params_bounds_test
     driver_kernel_params_bounds_test.cpp
 )
 
+add_executable(cumetal_runtime_copy_integer_words_test
+    runtime_copy_integer_words_test.cpp
+)
+target_link_libraries(cumetal_runtime_copy_integer_words_test
+    PRIVATE
+        cumetal_runtime
+)
+# Reserves 8 GiB, so it does not share the GPU with other tests.
+foreach(cumetal_pointer_mode 0 1)
+    add_test(
+        NAME functional_runtime_copy_integer_words_device_addresses_${cumetal_pointer_mode}
+        COMMAND cumetal_runtime_copy_integer_words_test
+    )
+    set_tests_properties(
+        functional_runtime_copy_integer_words_device_addresses_${cumetal_pointer_mode}
+        PROPERTIES
+            ENVIRONMENT "CUMETAL_USE_METAL_DEVICE_ADDRESSES=${cumetal_pointer_mode}"
+            SKIP_RETURN_CODE 77
+            RUN_SERIAL TRUE
+    )
+endforeach()
+
 add_executable(cumetal_nested_device_pointer_test
     nested_device_pointer_test.cpp
 )

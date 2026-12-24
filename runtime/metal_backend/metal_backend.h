@@ -19,6 +19,9 @@ public:
         return reinterpret_cast<std::uintptr_t>(contents());
     }
     virtual std::size_t length() const = 0;
+    // Makes device_address() valid on the CPU too, as a second mapping of
+    // contents(). Returns whether it is; the mapping lasts as long as the buffer.
+    virtual bool map_at_device_address() { return false; }
 };
 
 class Stream {

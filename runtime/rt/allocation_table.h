@@ -28,6 +28,12 @@ public:
         std::size_t remaining_size = 0;
         AllocationKind kind = AllocationKind::kDevice;
         unsigned int host_alloc_flags = 0;
+        // The address is the buffer's other mapping, not the pointer the
+        // application was given.
+        bool alias = false;
+        // cudaHostRegister memory: its host and device addresses are distinct
+        // pointers, so copies never turn one into the other.
+        bool registered = false;
     };
 
     bool insert(void* base,
@@ -36,7 +42,8 @@ public:
                 unsigned int host_alloc_flags,
                 std::shared_ptr<metal_backend::Buffer> buffer,
                 std::string* error_message,
-                bool alias = false);
+                bool alias = false,
+                bool registered = false);
     bool erase(void* base);
     bool resolve(const void* ptr, ResolvedAllocation* resolved) const;
     // Sorted, non-overlapping [base, end) intervals of the current entries.
@@ -45,8 +52,8 @@ public:
     // that actually fall inside an allocation.
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> snapshot_ranges() const;
     // True when rewriting every embedded pointer would be a no-op: for
-    // to_device, every entry base already equals its buffer's device
-    // address; for host restore, every entry base already equals its
+    // to_device, every public base already equals its buffer's device
+    // address (aliases are never rewritten); for host restore, every entry base already equals its
     // buffer's host contents address. Empty tables are identity.
     bool pointer_relocation_is_identity(bool to_device) const;
     std::size_t total_allocated_size() const;
@@ -59,6 +66,7 @@ private:
         unsigned int host_alloc_flags = 0;
         std::shared_ptr<metal_backend::Buffer> buffer;
         bool alias = false;
+        bool registered = false;
     };
 
     std::map<std::uintptr_t, Entry> entries_;

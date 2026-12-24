@@ -1,5 +1,7 @@
 #include "cumetal/common/kernel_abi.h"
 #include "metal_backend.h"
+
+#include "device_address_mapping.h"
 #include "cumetal/common/compile_trace.h"
 #include "cumetal/ptx/lower_to_llvm.h"
 #include "metal_math_mode.h"
@@ -325,6 +327,9 @@ public:
         : buffer_(buffer), heap_backed_(heap_backed) {}
 
     ~BufferImpl() override {
+        if (mapped_at_device_address_) {
+            unmap_device_address(device_address(), length());
+        }
         // Heap-backed allocations are covered by useHeap and are never in the
         // registry.
         if (!heap_backed_) {
@@ -342,6 +347,14 @@ public:
 
     std::size_t length() const override {
         return static_cast<std::size_t>([buffer_ length]);
+    }
+
+    bool map_at_device_address() override {
+        if (!mapped_at_device_address_) {
+            mapped_at_device_address_ =
+                metal_backend::map_at_device_address(contents(), device_address(), length());
+        }
+        return mapped_at_device_address_;
     }
 
     id<MTLBuffer> handle() const {
@@ -364,6 +377,7 @@ public:
 private:
     id<MTLBuffer> buffer_;
     bool heap_backed_ = false;
+    bool mapped_at_device_address_ = false;
     id<MTLSharedEvent> last_access_event_ = nil;
     std::uint64_t last_access_value_ = 0;
 };

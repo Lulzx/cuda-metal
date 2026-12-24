@@ -5,8 +5,10 @@
 // dereferences them on the host.
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <unistd.h>
 
 constexpr int kN = 256;
 
@@ -156,6 +158,43 @@ int main() {
         return fail("plain data round trip");
     for (int i = 0; i < kN; ++i)
         if (raw[i] != 0x0123456789abcdefull + static_cast<std::uint64_t>(i)) return fail("plain data changed");
+
+    // 4. Registered memory: kernels follow stored device pointers, and what a
+    //    kernel stores comes back as that same device pointer.
+    const std::size_t page = static_cast<std::size_t>(getpagesize());
+    void* memory = nullptr;
+    int* registered_dev = nullptr;
+    if (posix_memalign(&memory, page, page) != 0 ||
+        cudaHostRegister(memory, page, cudaHostRegisterMapped) != cudaSuccess ||
+        cudaHostGetDevicePointer(reinterpret_cast<void**>(&registered_dev), memory, 0) !=
+            cudaSuccess)
+        return fail("cudaHostRegister");
+    auto* registered = static_cast<int*>(memory);
+    for (int i = 0; i < kN; ++i) {
+        registered[i] = 7 * i;
+        pinned_table[i] = registered_dev + i;
+    }
+    cudaMemcpyAsync(table, pinned_table, kN * sizeof(int*), cudaMemcpyHostToDevice, stream);
+    read_pointers<<<1, kN, 0, stream>>>(table, out);
+    write_pointers<<<1, kN, 0, stream>>>(registered_dev, device_values, table);
+    int read[kN];
+    if (cudaStreamSynchronize(stream) != cudaSuccess ||
+        cudaMemcpy(read, out, sizeof read, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(pinned_table, table, kN * sizeof(int*), cudaMemcpyDeviceToHost) != cudaSuccess)
+        return fail("registered pointers");
+    for (int i = 0; i < kN; ++i) {
+        if (read[i] != 7 * i) return fail("kernel misread registered memory");
+        if ((i & 1) == 0 && pinned_table[i] != registered_dev + i)
+            return fail("registered device pointer changed");
+    }
+    // Passing the host pointer itself as an argument keeps working.
+    write_pointers<<<1, kN, 0, stream>>>(registered, device_values, table);
+    read_pointers<<<1, kN, 0, stream>>>(table, out);
+    if (cudaStreamSynchronize(stream) != cudaSuccess ||
+        cudaMemcpy(read, out, sizeof read, cudaMemcpyDeviceToHost) != cudaSuccess || read[2] != 14)
+        return fail("registered host pointer argument");
+    cudaHostUnregister(memory);
+    std::free(memory);
 
     std::printf("PASS: embedded pointers survive pinned copies\n");
     return 0;

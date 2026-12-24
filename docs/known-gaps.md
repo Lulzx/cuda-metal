@@ -80,14 +80,13 @@ holds the exact boundary.
 - Cooperative grid sync only up to one resident block per reported GPU core.
 - 31 argument buffer slots; kernels using hidden features lose slots 25-30.
 - Stream priorities are always zero; device clocks are not cycle counts.
-- A pointer passed as a plain 64-bit integer kernel argument, or written by
-  the host straight into managed or mapped memory, is honoured as a device
-  address only under `CUMETAL_USE_METAL_DEVICE_ADDRESSES=1`; by default the GPU
-  reads through the host address and gets garbage. On macOS 15+, that mode uses
-  queue residency sets and preserves cross-stream concurrency (older macOS falls
-  back to per-dispatch `useResources`, which serializes streams). Pointers
-  kernels store and pointers copied in with `cudaMemcpy*` work in either mode.
-  Parameter inference recognises a handle spilled into a stack struct that a
+- Launches in one stream that depend on each other only through pointers stored
+  in memory or passed as plain integers are ordered only under
+  `CUMETAL_USE_METAL_DEVICE_ADDRESSES=1`. On macOS 15+, that mode uses queue
+  residency sets and preserves cross-stream concurrency (older macOS falls back
+  to per-dispatch `useResources`, which serializes streams).
+- Parameter inference recognises a pointer passed as a 64-bit integer when it is
+  a handle spilled into a stack struct that a
   helper dereferences (COLMAP's texture objects); other shapes are not detected.
 - `nvcc --default-stream per-thread` is accepted and defines
   `CUDA_API_PER_THREAD_DEFAULT_STREAM`, but stream 0 still means the legacy

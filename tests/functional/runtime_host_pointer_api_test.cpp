@@ -201,8 +201,9 @@ int main() {
         }
         void* registered_alias = nullptr;
         if (cudaHostGetDevicePointer(&registered_alias, raw, 0) != cudaSuccess ||
-            registered_alias != raw) {
-            std::fprintf(stderr, "FAIL: registered memory should map to itself\n");
+            registered_alias == raw || static_cast<float*>(registered_alias)[17] != 8.5f) {
+            // CUDA gives registered memory distinct host and device addresses.
+            std::fprintf(stderr, "FAIL: registered memory needs its own device pointer\n");
             return 1;
         }
         void* copy_dst = nullptr;

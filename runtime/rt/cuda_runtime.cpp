@@ -1407,6 +1407,12 @@ void relocate_embedded_device_pointers(
             continue;
         }
         const std::uintptr_t relocated = gpu_base + resolved.offset;
+        // The application never sees the CPU mapping of a buffer whose public
+        // pointer is its GPU address, so a word inside it is data. In AMReX's
+        // 14 GB arena the integers {123, 124} were taken for one.
+        // Registered memory has a separate device pointer, which the
+        // application gets from cudaHostGetDevicePointer.
+        if ((resolved.alias || resolved.registered) && candidate != relocated) continue;
         std::memcpy(data + offset, &relocated, sizeof(relocated));
         if (resident_buffers != nullptr) {
             resident_buffers->push_back(resolved.buffer);
@@ -1421,12 +1427,9 @@ void relocate_embedded_device_pointers(
     relocate_embedded_device_pointers(bytes->data(), bytes->size(), resident_buffers);
 }
 
-bool use_metal_device_addresses();
-
 void restore_embedded_host_pointers(std::uint8_t* data, std::size_t size) {
     if (data == nullptr || size < sizeof(std::uintptr_t)) return;
     RuntimeState& state = runtime_state();
-    const bool device_addresses = use_metal_device_addresses();
     if (state.allocations.pointer_relocation_is_identity(/*to_device=*/false)) {
         return;
     }
@@ -1442,13 +1445,10 @@ void restore_embedded_host_pointers(std::uint8_t* data, std::size_t size) {
             resolved.buffer == nullptr || resolved.buffer->contents() == nullptr) {
             continue;
         }
-        // Hand back the pointer the application was given: a device
-        // allocation's public pointer is its GPU address when
-        // CUMETAL_USE_METAL_DEVICE_ADDRESSES is set, which is what a kernel
-        // stored; pinned memory's public pointer is always its CPU mapping.
-        if (device_addresses && resolved.kind == cumetal::rt::AllocationKind::kDevice) {
-            continue;
-        }
+        // Hand back the pointer the application was given. That is the GPU
+        // address a kernel stored, except for buffers that could not be mapped
+        // at their GPU address.
+        if (!resolved.alias || resolved.registered) continue;
         const std::uintptr_t host_base =
             reinterpret_cast<std::uintptr_t>(resolved.buffer->contents());
         if (host_base > std::numeric_limits<std::uintptr_t>::max() - resolved.offset) {
@@ -1463,6 +1463,25 @@ bool use_metal_device_addresses() {
     const char* value = std::getenv("CUMETAL_USE_METAL_DEVICE_ADDRESSES");
     return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0 &&
            std::strcmp(value, "false") != 0 && std::strcmp(value, "FALSE") != 0;
+}
+
+// The pointer handed to the application and the buffer's other address, if any.
+// Buffers are mapped on the CPU at their GPU address where possible, so that one
+// value serves host code, kernels, and pointers stored in either's memory.
+struct BufferAddresses {
+    void* base = nullptr;
+    void* alias = nullptr;
+};
+
+BufferAddresses choose_buffer_addresses(cumetal::metal_backend::Buffer& buffer,
+                                        bool prefer_device_address) {
+    void* const host = buffer.contents();
+    void* const device = reinterpret_cast<void*>(buffer.device_address());
+    BufferAddresses addresses;
+    addresses.base = buffer.map_at_device_address() || prefer_device_address ? device : host;
+    addresses.alias = addresses.base == host ? device : host;
+    if (addresses.alias == addresses.base) addresses.alias = nullptr;
+    return addresses;
 }
 
 void collect_texture_resource_residency(
@@ -3381,8 +3400,7 @@ cudaError_t cudaMalloc(void** dev_ptr, size_t size) {
     if (host_base == nullptr || (use_metal_device_addresses() && device_address == 0)) {
         return fail(cudaErrorMemoryAllocation);
     }
-    void* device_base = reinterpret_cast<void*>(device_address);
-    void* base = use_metal_device_addresses() ? device_base : host_base;
+    const auto [base, alias] = choose_buffer_addresses(*buffer, use_metal_device_addresses());
 
     RuntimeState& state = runtime_state();
     if (!state.allocations.insert(base, size, cumetal::rt::AllocationKind::kDevice,
@@ -3391,13 +3409,9 @@ cudaError_t cudaMalloc(void** dev_ptr, size_t size) {
         return fail(cudaErrorMemoryAllocation);
     }
 
-    // Metal kernels store MTLBuffer GPU virtual addresses when they write
-    // pointers into device-resident tables.  CUDA's host-facing pointer can be
-    // either that address or the shared-memory CPU mapping, depending on the
-    // compatibility mode.  Track both identities so a pointer produced on
-    // either side resolves to the same allocation and byte offset.
-    void* alias = (base == host_base) ? device_base : host_base;
-    if (alias != nullptr && alias != base &&
+    // Track both of the buffer's addresses so that a pointer produced on either
+    // side resolves to the same allocation and byte offset.
+    if (alias != nullptr &&
         !state.allocations.insert(alias, size, cumetal::rt::AllocationKind::kDevice,
                                   /*host_alloc_flags=*/0,
                                   buffer, &error, /*alias=*/true)) {
@@ -3482,10 +3496,13 @@ cudaError_t cudaHostAlloc(void** ptr, size_t size, unsigned int flags) {
         return fail(alloc_status == cudaSuccess ? cudaErrorMemoryAllocation : alloc_status);
     }
 
-    void* base = buffer->contents();
-    if (base == nullptr) {
+    if (buffer->contents() == nullptr) {
         return fail(cudaErrorMemoryAllocation);
     }
+    // Host code must be able to use this pointer, so the GPU address serves
+    // only when it is mapped on the CPU.
+    const auto [base, alias] =
+        choose_buffer_addresses(*buffer, /*prefer_device_address=*/false);
 
     RuntimeState& state = runtime_state();
     if (!state.allocations.insert(base, size, cumetal::rt::AllocationKind::kHost, flags,
@@ -3493,9 +3510,8 @@ cudaError_t cudaHostAlloc(void** ptr, size_t size, unsigned int flags) {
         return fail(cudaErrorMemoryAllocation);
     }
 
-    void* device_alias = reinterpret_cast<void*>(buffer->device_address());
-    if (device_alias != nullptr && device_alias != base) {
-        if (!state.allocations.insert(device_alias, size,
+    if (alias != nullptr) {
+        if (!state.allocations.insert(alias, size,
                                       cumetal::rt::AllocationKind::kHost, flags,
                                       buffer, &error, /*alias=*/true)) {
             state.allocations.erase(base);
@@ -3542,15 +3558,20 @@ cudaError_t cudaHostRegister(void* ptr, size_t size, unsigned int flags) {
     if (cumetal::metal_backend::wrap_host_buffer(ptr, size, &buffer, &error) ==
             cudaSuccess &&
         buffer != nullptr) {
+        // Lets host code read through the device pointer as well. Failure only
+        // means that pointer is for kernels and CUDA calls alone, as in CUDA.
+        (void)buffer->map_at_device_address();
         if (!state.allocations.insert(ptr, size, cumetal::rt::AllocationKind::kHost,
-                                      flags, buffer, &error)) {
+                                      flags, buffer, &error, /*alias=*/false,
+                                      /*registered=*/true)) {
             return fail(cudaErrorMemoryAllocation);
         }
         void* device_alias = reinterpret_cast<void*>(buffer->device_address());
         if (device_alias != nullptr && device_alias != ptr) {
             if (!state.allocations.insert(device_alias, size,
                                           cumetal::rt::AllocationKind::kHost, flags,
-                                          buffer, &error, /*alias=*/true)) {
+                                          buffer, &error, /*alias=*/true,
+                                          /*registered=*/true)) {
                 state.allocations.erase(ptr);
                 return fail(cudaErrorMemoryAllocation);
             }
@@ -3593,7 +3614,7 @@ cudaError_t cudaHostGetDevicePointer(void** dev_ptr, void* host_ptr, unsigned in
         return fail(cudaErrorInvalidValue);
     }
 
-    *dev_ptr = use_metal_device_addresses()
+    *dev_ptr = (use_metal_device_addresses() || resolved.registered)
                    ? reinterpret_cast<void*>(resolved.buffer->device_address() + resolved.offset)
                    : host_ptr;
     return fail(cudaSuccess);
@@ -5670,10 +5691,7 @@ cudaError_t cudaGraphAddMemAllocNode(cudaGraphNode_t* pGraphNode,
         delete node;
         return fail(cudaErrorMemoryAllocation);
     }
-    void* host_base = buffer->contents();
-    void* device_base = reinterpret_cast<void*>(device_address);
-    void* base = use_metal_device_addresses() ? device_base : host_base;
-    void* alias = base == host_base ? device_base : host_base;
+    const auto [base, alias] = choose_buffer_addresses(*buffer, use_metal_device_addresses());
 
     std::shared_ptr<GraphAllocationState> allocation(
         new (std::nothrow) GraphAllocationState(),
@@ -8508,6 +8526,12 @@ cudaError_t cudaPointerGetAttributes(cudaPointerAttributes* attributes, const vo
         attributes->type = cudaMemoryTypeManaged;
         attributes->devicePointer = const_cast<void*>(ptr);
         attributes->hostPointer = const_cast<void*>(ptr);
+        if (resolved.registered) {
+            attributes->devicePointer =
+                reinterpret_cast<void*>(resolved.buffer->device_address() + resolved.offset);
+            attributes->hostPointer =
+                static_cast<unsigned char*>(resolved.buffer->contents()) + resolved.offset;
+        }
     } else {
         attributes->type = cudaMemoryTypeHost;
         attributes->hostPointer = const_cast<void*>(ptr);

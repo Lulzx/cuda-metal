@@ -6,6 +6,8 @@ All notable changes to CuMetal are documented here. Format follows
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-24
+
 ### Fixed
 
 - **Texture handles in PTX launches.** Kernels that mix `.ptr` parameters with
@@ -19,6 +21,11 @@ All notable changes to CuMetal are documented here. Format follows
   data, without an error, once a block's static plus dynamic threadgroup memory
   passes 64 KB. Such launches now always use the kernel's device-memory spill
   variant, and fail with `cudaErrorInvalidValue` when it has none.
+- **Integers changed by host-to-device copies.** Copies rewrote any word that
+  looked like an address inside an allocation's CPU mapping. With AMReX's 14 GB
+  arena, small integers matched it in some runs, depending on where macOS placed
+  the arena, and a ghost-cell copy was lost. Allocations are now also mapped on
+  the CPU at their GPU address, so their pointers need no rewriting.
 - **Loops with two exits around a barrier.** An inner loop's exit to the
   enclosing loop's header could leave the enclosing loop instead of continuing
   it. In block-level BF16 GEMMs only the first accumulator of each warp was
@@ -66,6 +73,12 @@ All notable changes to CuMetal are documented here. Format follows
 - Dominators, loop queries and PTX register liveness are computed on bit rows or
   cached. NVIDIA's `tf32TensorCoreGemm` kernel now lowers to MSL in about 2.5 s
   in an optimized build; before, it had not finished after 120 s.
+- Memory registered with `cudaHostRegister` has a separate device pointer, as in
+  CUDA. `cudaHostGetDevicePointer` and `cudaPointerGetAttributes` return it, and
+  copies no longer convert host pointers stored in data.
+- `cudaMalloc` and `cudaHostAlloc` return the buffer's GPU address in both
+  pointer modes. Large synchronous host-to-device copies are about five times
+  faster on an M4 Pro (12 to 67 GB/s), because they no longer scan for pointers.
 - FP32 to BF16 conversion is branch-free, with the same result for every input.
 
 ### Added

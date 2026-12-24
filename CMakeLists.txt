@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.28)
 
-project(cumetal VERSION 0.9.3 LANGUAGES C CXX OBJCXX)
+project(cumetal VERSION 0.9.4 LANGUAGES C CXX OBJCXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -316,6 +316,7 @@ add_library(cumetal_runtime SHARED
     runtime/rt/cuda_runtime.cpp
     runtime/rt/hash_shim.cpp
     runtime/metal_backend/metalcpp_impl.cpp
+    runtime/metal_backend/device_address_mapping.cpp
     runtime/metal_backend/metal_backend.mm
 )
 

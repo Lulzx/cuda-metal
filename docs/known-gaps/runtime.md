@@ -172,16 +172,16 @@ fire-and-forget graph semantics are not implemented.
   operation. Memsets targeting pageable host memory, which CUDA rejects and
   CuMetal accepts on unified memory, are completed before returning for the
   same reason.
-- A CuMetal device pointer is the CPU mapping of a shared buffer, but Metal
-  dereferences GPU virtual addresses. So that structures holding device pointers
-  survive `cudaMemcpy`, host-to-device copies rewrite every pointer-aligned
-  8-byte word that falls inside a live allocation to its GPU address, and
-  device-to-host copies reverse it. The rewrite is heuristic: integer data that
-  happens to equal such an address is rewritten too, so a kernel reading it as
-  an integer sees the GPU address. Each copy filters words against one
-  snapshot of the allocation intervals, so plain data costs a comparison
-  rather than a locked lookup, but the scan still visits every word of every
-  host/device copy.
+- `cudaMalloc`, `cudaHostAlloc` and graph allocations return the buffer's GPU
+  virtual address, which CuMetal also maps on the CPU. Pointers stored in
+  structures therefore survive host/device copies unchanged. Only when that
+  address is already in use in the process does the allocation keep its CPU
+  address; copies then rewrite every pointer-aligned 8-byte word that falls
+  inside it, which can also change equal integer data.
+- Memory registered with `cudaHostRegister` has separate host and device
+  pointers, as in CUDA. Kernels that find a pointer in memory or in a struct
+  argument need the one from `cudaHostGetDevicePointer`; copies do not convert
+  between the two. The host pointer still works as a direct kernel argument.
 - Managed-memory API compatibility does not imply CUDA concurrent managed access
   or CPU/GPU atomics. Prefetch/advice/range-query/attach calls validate tracked
   spans and arguments and preserve prefetch stream ordering, but do not control
@@ -198,16 +198,14 @@ fire-and-forget graph semantics are not implemented.
   residency set attached to every command queue, so such a pointer reaches a
   resident allocation in either pointer mode; before, the default mode read
   zeros and dropped writes for any allocation from 1 MiB up, with no error.
-  What still decides the mode is how the stored pointer was *written*:
-  - Pointers a kernel stored, and pointers the host copied in with
-    `cudaMemcpy*` or `cuMemcpy*` (which rewrite them to GPU addresses), work
-    in the default mode.
-  - Pointers the host writes straight into memory the GPU reads -- managed,
-    mapped-pinned or registered host memory filled through its CPU mapping --
-    are CPU addresses in the default mode and read garbage on the GPU. So is a
-    pointer passed as a plain 64-bit integer argument. These need
-    `CUMETAL_USE_METAL_DEVICE_ADDRESSES=1`, under which public device pointers
-    are GPU addresses.
+  What still differs between the modes:
+  - Pointers from `cudaMalloc` and `cudaHostAlloc` are GPU addresses in both, so
+    they also work when the host writes them straight into managed or mapped
+    memory, or passes them as plain 64-bit integers.
+  - Only `CUMETAL_USE_METAL_DEVICE_ADDRESSES=1` orders launches in one stream
+    that depend on each other solely through such pointers. By default Metal
+    sees no dependency there, so set it for pointer-heavy programs (AMReX,
+    PhysX, LAMMPS).
   - On macOS 15+, `CUMETAL_USE_METAL_DEVICE_ADDRESSES=1` uses the same
     queue-attached residency set as the default mode, plus intra-stream encoder
     fences and buffer barriers for pointer-reached writes, so it preserves

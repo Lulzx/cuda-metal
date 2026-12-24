@@ -8,7 +8,8 @@ bool AllocationTable::insert(void* base,
                              unsigned int host_alloc_flags,
                              std::shared_ptr<metal_backend::Buffer> buffer,
                              std::string* error_message,
-                             bool alias) {
+                             bool alias,
+                             bool registered) {
     if (base == nullptr || size == 0 || buffer == nullptr) {
         if (error_message != nullptr) {
             *error_message = "allocation table insert received invalid arguments";
@@ -50,6 +51,7 @@ bool AllocationTable::insert(void* base,
         .host_alloc_flags = host_alloc_flags,
         .buffer = std::move(buffer),
         .alias = alias,
+        .registered = registered,
     };
     generation_.fetch_add(1, std::memory_order_release);
     return true;
@@ -126,6 +128,8 @@ bool AllocationTable::resolve(const void* ptr, ResolvedAllocation* resolved) con
     resolved->remaining_size = entry.size - resolved->offset;
     resolved->kind = entry.kind;
     resolved->host_alloc_flags = entry.host_alloc_flags;
+    resolved->alias = entry.alias;
+    resolved->registered = entry.registered;
     // Refill only if no mutation raced us while the lock was held.
     if (generation_.load(std::memory_order_acquire) == generation) {
         mru.table = this;
@@ -140,6 +144,9 @@ bool AllocationTable::resolve(const void* ptr, ResolvedAllocation* resolved) con
 bool AllocationTable::pointer_relocation_is_identity(bool to_device) const {
     std::shared_lock lock(mutex_);
     for (const auto& [base, entry] : entries_) {
+        // Only public addresses are rewritten for the device, and only aliases
+        // are rewritten for the host. Registered memory never is.
+        if (entry.registered || entry.alias == to_device) continue;
         if (entry.buffer == nullptr) return false;
         const std::uintptr_t target =
             to_device ? entry.buffer->device_address()
